@@ -1,5 +1,5 @@
 name: lifeos
-version: "0.2.0"
+version: "0.2.1"
 description: "Pulse for Hermes Desktop and LifeOS runtime: ISA/Loop state, evidence rollups, public-profile previews, and capability status."
 provides_tools:
   - lifeos_isa

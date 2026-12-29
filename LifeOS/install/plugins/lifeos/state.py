@@ -124,7 +124,10 @@ class LifeOSState:
 
     def get_isa(self, isa_id: str) -> dict[str, Any]:
         with self._connection() as db:
-            row = db.execute("SELECT * FROM isa WHERE id = ?", (isa_id,)).fetchone()
+            return self._read_isa(db, isa_id)
+
+    def _read_isa(self, db: sqlite3.Connection, isa_id: str) -> dict[str, Any]:
+        row = db.execute("SELECT * FROM isa WHERE id = ?", (isa_id,)).fetchone()
         if row is None:
             raise KeyError(f"ISA not found: {isa_id}")
         return self._serialize_isa(row)
@@ -142,33 +145,33 @@ class LifeOSState:
         complete_criteria: Sequence[str] = (),
         evidence: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        current = self.get_isa(isa_id)
         valid_phases = {"observe", "think", "plan", "build", "execute", "verify", "learn", "complete"}
-        next_phase = (phase or current["phase"]).strip().lower()
-        if next_phase not in valid_phases:
-            raise ValueError(f"unsupported ISA phase: {next_phase}")
         completed = set(complete_criteria)
         evidence = evidence or {}
-        criteria = []
-        known = set()
-        for criterion in current["criteria"]:
-            updated = dict(criterion)
-            known.add(updated["id"])
-            if updated["id"] in completed:
-                updated["complete"] = True
-            if updated["id"] in evidence:
-                updated["evidence"] = str(evidence[updated["id"]])
-            criteria.append(updated)
-        unknown = (completed | set(evidence)) - known
-        if unknown:
-            raise ValueError(f"unknown criterion ids: {', '.join(sorted(unknown))}")
-        now = self._now()
         with self._connection() as db:
+            # Desktop and agent tools use separate connections, often in separate
+            # processes. Reserve the writer before reading the shared JSON row.
+            db.execute("BEGIN IMMEDIATE")
+            current = self._read_isa(db, isa_id)
+            next_phase = (phase or current["phase"]).strip().lower()
+            if next_phase not in valid_phases:
+                raise ValueError(f"unsupported ISA phase: {next_phase}")
+
+            criteria = current["criteria"]
+            unknown = (completed | set(evidence)) - {c["id"] for c in criteria}
+            if unknown:
+                raise ValueError(f"unknown criterion ids: {', '.join(sorted(unknown))}")
+            for criterion in criteria:
+                key = criterion["id"]
+                if key in completed:
+                    criterion["complete"] = True
+                if key in evidence:
+                    criterion["evidence"] = str(evidence[key])
             db.execute(
                 "UPDATE isa SET phase = ?, updated_at = ?, criteria_json = ? WHERE id = ?",
-                (next_phase, now, json.dumps(criteria, sort_keys=True), isa_id),
+                (next_phase, self._now(), json.dumps(criteria, sort_keys=True), isa_id),
             )
-        return self.get_isa(isa_id)
+            return self._read_isa(db, isa_id)
 
     def record_event(self, event_type: str, detail: Mapping[str, Any], occurred_at: str | None = None) -> dict[str, Any]:
         event_type = event_type.strip().lower()

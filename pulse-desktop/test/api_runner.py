@@ -30,7 +30,10 @@ with tempfile.TemporaryDirectory(prefix="pulse-api-") as tmp:
     if os.environ.get("PULSE_FIXTURES") == "1":
         corpus = home / "fiction"
         corpus.mkdir()
-        (corpus / "GOALS.md").write_text("# Goals\n- G1: Learn watercolor 40%\n")
+        (corpus / "GOALS.md").write_text(
+            "# Goals\n## G0: Learn watercolor\n  - Status: sketch in progress\n"
+            "  - Progress: 40%\n## G1: Frame a landscape\n"
+        )
         (corpus / "MISSION.md").write_text("## M1: Explore colors\n")
         (home / "lifeos").mkdir()
         (home / "lifeos/pulse.json").write_text(json.dumps({"telos_dir": str(corpus)}))

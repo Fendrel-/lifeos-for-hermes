@@ -118,6 +118,9 @@ _SECTIONS = {
     "projects": ("J", ("projects",)),
 }
 _SCAFFOLD = re.compile(r"(?i)^(?:\(sample\b|\[sample\]|\[your\b|todo\b|tbd\b|placeholder\b|<.+?>$)")
+_SECTION_NAMES = {name for _, names in _SECTIONS.values() for name in names}
+_PROGRESS = re.compile(r"\bprogress\s*:\s*(100|[0-9]{1,2})\s*%", re.I)
+_DETAIL = re.compile(r"^(?:progress|status|evidence|notes?|target|deadline|due|kpi|source)\s*:", re.I)
 
 
 def _entries(text: str, prefix: str):
@@ -125,34 +128,56 @@ def _entries(text: str, prefix: str):
     text = re.sub(r"\A---\n.*?\n---(?:\n|$)", "", text, flags=re.S)
     text = re.sub(r"<!--.*?-->|```.*?```", "", text, flags=re.S)
     rows, seen = [], set()
+    current = None
+    entry_indent = None
+    heading_depth = 0
     for line in text.splitlines():
-        if len(rows) == 200:
-            break
         raw = line.strip()
-        if not raw or raw.startswith(("# ", ">", "|", "---", "![", "<")):
+        if not raw or raw.startswith((">", "|", "---", "![", "<")):
             continue
-        marker = re.match(r"^(?:#{2,5}\s+|[-+*]\s+|\d+[.)]\s+)", raw)
+        marker = re.match(r"^(?:(#{1,5})\s+|[-+*]\s+|\d+[.)]\s+)", raw)
+        depth = len(marker[1]) if marker and marker[1] else 0
         label = raw[marker.end():] if marker else raw
         label = re.sub(r"^\[[ xX]\]\s*", "", label.replace("**", "").replace("`", "")).strip()
         explicit = re.match(rf"^({prefix}\d+)\b[\s.:\-–—]*", label, re.I)
         if explicit:
             label = label[explicit.end():].strip()
-        if not label or _SCAFFOLD.match(label):
+        if not explicit and (depth == 1 or label.lower().strip(":") in _SECTION_NAMES):
+            current = None
+            entry_indent = None
+            heading_depth = 0
+            continue
+        if not explicit and _DETAIL.match(label):
+            progress = _PROGRESS.match(label)
+            if prefix == "G" and current is not None and progress:
+                current["pct"] = int(progress[1])
+            continue
+
+        # Notes belong to their list item or numbered heading. They must never
+        # take an ID from the next real entry, including a later explicit G0.
+        indent = len(line) - len(line.lstrip())
+        if entry_indent is not None and not depth and indent > entry_indent:
+            continue
+        if heading_depth and not explicit and (depth == 0 or depth > heading_depth):
             continue
         if not marker and not explicit and (prefix != "M" or rows):
             continue
-        if label.lower().strip(":") in {alias for _, aliases in _SECTIONS.values() for alias in aliases}:
+        if len(rows) == 200:
+            break
+        ident = explicit[1].upper() if explicit else None
+        current = None
+        heading_depth = depth if explicit else 0
+        entry_indent = indent
+        if not label or _SCAFFOLD.match(label) or ident in seen:
             continue
-        ident = explicit[1].upper() if explicit else prefix + str(len(rows))
-        if ident in seen:
-            continue
-        seen.add(ident)
+        if ident:
+            seen.add(ident)
         refs = list(dict.fromkeys(re.findall(r"\b[MGPCSJ]\d+\b", label)))[:24]
         item = {"id": ident, "title": label[:240], "summary": label[240:1000], "references": refs}
         if prefix == "M":
             item.update(horizon="", active=True, addresses=[r for r in refs if r.startswith("P")])
         elif prefix == "G":
-            progress = re.search(r"\b(100|[0-9]{1,2})\s*%", label)
+            progress = _PROGRESS.search(label)
             item.update(addresses=refs, kpi="", target="", pct=int(progress[1]) if progress else 0,
                         delta=0, dims=[], metrics=[])
         elif prefix == "P":
@@ -166,6 +191,18 @@ def _entries(text: str, prefix: str):
             item.update(strategy=next((r for r in refs if r.startswith("S")), ""),
                         dims=[], status="green", work=[])
         rows.append(item)
+        current = item
+
+    # Allocate anonymous IDs only after reserving all authored IDs. Keep the
+    # original row number when possible, skipping occupied numbers in order.
+    candidate = 0
+    for index, item in enumerate(rows):
+        if item["id"] is None:
+            candidate = max(candidate, index)
+            while f"{prefix}{candidate}" in seen:
+                candidate += 1
+            item["id"] = f"{prefix}{candidate}"
+            candidate += 1
     return rows
 
 

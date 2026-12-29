@@ -23,6 +23,32 @@ If you omit `sections`, Pulse looks for the corresponding Markdown filenames suc
 
 The dashboard runs inside a restricted frame. All reads and writes go through a small set of named Hermes plugin operations. Observer mode reloads the frame with examples and skips personal reads.
 
+### Interview notes and goal progress
+
+In plugin 0.2.1, `/interview` can save structured Markdown to a configured TELOS directory. Once you approve the answers, reload Pulse. This example belongs in `GOALS.md`.
+
+```markdown
+# Goals
+
+## G0: Cut waste by 25%
+- Status: In progress
+- Progress: 40%
+- Evidence: First monthly review
+
+## G1: Share the results
+- Notes: Include the baseline
+```
+
+Pulse displays two goals. The first has 40% progress. Its 25% target stays in the title. The second has no reported progress and the dashboard uses its default of zero. Use a whole number from 0 to 100 with the `Progress:` label, either on a detail line or inline in parentheses.
+
+Numbered headings keep their notes together. You can also use a flat list such as `- G0: Write a draft` with indented notes. Pulse reserves explicit IDs before numbering other entries. Keep IDs unique and stable for references. If an ID repeats, Pulse displays the first substantive entry. Generated IDs can change when the file is reordered. The reader leaves your Markdown unchanged.
+
+### Updating from 0.2.0
+
+This patch changes only plugin code and version metadata. The importer preserves existing installations, so a new version can appear as a conflict. For an unmodified 0.2.0 installation, quit Desktop, review local edits, then copy `state.py`, `plugin.yaml`, `dashboard/pulse.py` and `dashboard/manifest.json` from [the packaged plugin](../LifeOS/install/plugins/lifeos/) into the matching paths under `<HERMES_HOME>/plugins/lifeos/`. Restart the gateway if it is running separately, then reopen Desktop. Existing goals, skills and interview files require no migration.
+
+Desktop and the agent now save changes using one SQLite transaction per update. Simultaneous changes to different checks preserve both sets of evidence. When two updates explicitly replace the same field, the last committed value wins.
+
 ### Service limits
 
 The bundle contains the original dashboard views. It does not start the standalone daemon, Claude, scheduled work, or third-party integrations. Claude Ask, provider account polling, workflow execution, live sensors, health and calendar services and other daemon-specific actions are unavailable. Those panels use the upstream examples or an unavailable state. Unsupported actions cannot change data. Copied prompts and links are presented for manual use.

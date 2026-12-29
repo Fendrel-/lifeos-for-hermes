@@ -10,7 +10,10 @@ import importlib.util
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -31,7 +34,8 @@ class LifeOSRuntimeStateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.state = load_state_module().LifeOSState(Path(self.temp.name))
+        self.state_class = load_state_module().LifeOSState
+        self.state = self.state_class(Path(self.temp.name))
 
     def test_isa_lifecycle_preserves_criteria_and_calculates_progress(self):
         created = self.state.create_isa(
@@ -52,6 +56,48 @@ class LifeOSRuntimeStateTests(unittest.TestCase):
         self.assertEqual(updated["progress"], {"complete": 1, "total": 2})
         self.assertEqual(updated["criteria"][0]["evidence"], "portable scan passed")
         self.assertFalse(updated["criteria"][1]["complete"])
+
+    def test_overlapping_updates_keep_both_checks_evidence_and_phase(self):
+        # Synchronize at transaction start. With a deferred read followed by
+        # a separate write, both clients would already hold a stale snapshot.
+        gate = threading.Barrier(2, timeout=5)
+
+        class Client(self.state_class):
+            @contextmanager
+            def _connection(self):
+                with super()._connection() as db:
+                    def on_statement(sql):
+                        if sql.startswith("BEGIN"):
+                            gate.wait()
+
+                    db.set_trace_callback(on_statement)
+                    yield db
+
+        goal = self.state.create_isa("Test", "Goal", ["First", "Second"])
+        desktop = Client(self.state.root)
+        agent = Client(self.state.root)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(desktop.update_isa, goal["id"], phase="verify",
+                            complete_criteria=["ISC-1"], evidence={"ISC-1": "one"})
+            b = pool.submit(agent.update_isa, goal["id"], complete_criteria=["ISC-2"],
+                            evidence={"ISC-2": "two"})
+            a.result(timeout=15)
+            b.result(timeout=15)
+        self.assertFalse(gate.broken)
+        saved = self.state.get_isa(goal["id"])
+        self.assertEqual(saved["progress"], {"complete": 2, "total": 2})
+        self.assertEqual([c["evidence"] for c in saved["criteria"]], ["one", "two"])
+        self.assertEqual(saved["phase"], "verify")
+
+    def test_rejected_update_preserves_goal_and_releases_write_lock(self):
+        goal = self.state.create_isa("Test", "Goal", ["First"])
+        with self.assertRaises(ValueError):
+            self.state.update_isa(goal["id"], phase="plan", complete_criteria=["ISC-1", "ISC-2"])
+        with self.assertRaises(KeyError):
+            self.state.update_isa("missing", phase="plan")
+        self.assertEqual(self.state.get_isa(goal["id"]), goal)
+        other = self.state_class(self.state.root)
+        self.assertEqual(other.update_isa(goal["id"], phase="build")["phase"], "build")
 
     def test_event_rollup_is_deterministic_and_deduplicates_git_commits(self):
         self.state.record_event("app-focus", {"app": "Code", "interval_seconds": 120}, "2026-08-10T09:00:00Z")
@@ -83,6 +129,66 @@ class LifeOSRuntimeStateTests(unittest.TestCase):
         self.assertNotIn("sk-", serialized)
         self.assertNotIn("C:/" + "Users", serialized)
         self.assertGreater(profile["redaction_count"], 0)
+
+
+class PulseTelosTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("pulse_test", PLUGIN / "dashboard" / "pulse.py")
+        assert spec and spec.loader
+        cls.pulse = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.pulse)
+
+    def test_heading_notes_do_not_hide_the_next_goal_or_modify_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            folder = home / "TELOS"
+            folder.mkdir()
+            (home / "lifeos").mkdir()
+            (home / "lifeos/pulse.json").write_text(json.dumps({"telos_dir": str(folder)}))
+            source = folder / "GOALS.md"
+            document = ("# Goals\n## G0: Draft\n  - Status: pending\n- **Evidence:** outline\n"
+                        "- **Progress:** 30%\n## G1: Submit\n- Notes for an editor\n")
+            source.write_text(document, encoding="utf-8-sig")
+            before = source.read_bytes()
+            goals = self.pulse.telos(home)["goals"]
+            self.assertEqual([(g["id"], g["title"], g["pct"]) for g in goals],
+                             [("G0", "Draft", 30), ("G1", "Submit", 0)])
+            self.assertEqual(source.read_bytes(), before)
+
+    def test_generated_ids_leave_room_for_later_explicit_ids(self):
+        raw = ("# Goals\n- Draft\n  - outline\n  - [ ] review\n- **G0:** Submit\n"
+               "1. Publish\n2. G1: Announce\n- G1: Duplicate\n")
+        rows = self.pulse._entries(raw, "G")
+        self.assertEqual([r["title"] for r in rows], ["Draft", "Submit", "Publish", "Announce"])
+        self.assertEqual([r["id"] for r in rows][1::2], ["G0", "G1"])
+        self.assertEqual(len(set(r["id"] for r in rows)), 4)
+
+    def test_target_is_not_progress_and_nested_progress_stays_with_its_goal(self):
+        raw = ("- G0: Cut costs by 25%\n- G1: Grow by 50%\n  - Progress: 12%\n"
+               "- G2: Read (progress: 100%)\n- G3: Plan\n  - Progress: 101%\n"
+               "- G4: Write\n  - Target: 90%\n")
+        rows = self.pulse._entries(raw, "G")
+        self.assertEqual([r["pct"] for r in rows], [0, 12, 100, 0, 0])
+        self.assertEqual(rows[0]["title"], "Cut costs by 25%")
+
+    def test_skipped_entries_never_attach_their_notes_to_the_previous_goal(self):
+        raw = ("# G0: Draft\n- Progress: 65%\n- G0: Duplicate\n  - Progress: 90%\n"
+               "- G1: (sample) Ignore\n  - outline\n  - Progress: 80%\n"
+               "- G2: Submit\n- Progress: 5%\n")
+        rows = self.pulse._entries(raw, "G")
+        self.assertEqual([(r["id"], r["pct"]) for r in rows], [("G0", 65), ("G2", 5)])
+
+    def test_explicit_entries_lists_and_scaffolds_across_sections(self):
+        for prefix, aliases in self.pulse._SECTIONS.values():
+            with self.subTest(prefix=prefix):
+                raw = (f"# {aliases[0]}\n- **{prefix}0:** (sample) Example\n"
+                       f"{prefix}1: First\n- Status: active\n- {prefix}2: Second\n"
+                       "    - detail\n    - another detail\n")
+                rows = self.pulse._entries(raw, prefix)
+                self.assertEqual([r["title"] for r in rows], ["First", "Second"])
+        self.assertEqual(self.pulse._entries("# Goals\n<!-- no entries -->\n", "G"), [])
+        self.assertEqual(len(self.pulse._entries("- Write draft\n" * 205, "G")), 200)
 
 
 class LifeOSPluginRegistrationTests(unittest.TestCase):

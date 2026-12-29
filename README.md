@@ -22,6 +22,8 @@
 > [!IMPORTANT]
 > **[Pulse for Hermes Desktop](pulse-desktop/README.md)** ships with the optional LifeOS plugin. This fork merges upstream LifeOS 10.0.311.1 and builds all 62 dashboard routes from its React source. Hermes provides local goals, usage, skills and read-only TELOS data. Unconnected integrations show sample data or an unavailable state. The standalone daemon stays off.
 
+**LifeOS plugin 0.2.1** fixes overlapping saves from Hermes and Pulse. It also preserves explicit TELOS IDs when an interview adds notes or unnumbered entries. For goal completion, use a field such as `Progress: 40%`. Percentages in the goal title can describe targets. See [the Markdown example and update steps](pulse-desktop/README.md#interview-notes-and-goal-progress).
+
 ## What this is
 
 Life OS for Hermes packages the public LifeOS operating doctrine as Hermes-compatible skills and an optional native plugin. Its central idea is straightforward: give an agent explicit methods for understanding a current state, defining an ideal state, and closing the gap with evidence rather than improvisation.
