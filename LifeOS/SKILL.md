@@ -11,7 +11,7 @@ allowed-tools: Read, Write, Edit, Bash, Glob, Grep
 
 Point a Hermes-capable agent at **this `LifeOS/SKILL.md` file** from a complete HALOS release checkout and ask it to install HALOS. This is the single agent-operable installation entry point. It carries the procedure for discovery, dry-run, consent-gated import, optional plugin activation, settings classification, verification, and a precise handoff.
 
-It installs the Hermes-native HALOS port. It does **not** recreate the retired Claude Code, Pulse, launchd, file-memory, user-tree, symlink, or automatic-constitution runtime.
+It installs the Hermes-native HALOS port. It does **not** recreate the retired Claude Code, Pulse daemon, launchd, file-memory, user-tree, symlink, or automatic-constitution runtime.
 
 ## When to use
 
@@ -130,9 +130,13 @@ No automated public uninstaller exists. For removal, inventory the selected targ
 
 ## Boundaries
 
-Never invoke `DeployCore`, `DeployComponents`, `InstallHooks`, `ActivateImports`, the upstream shell installer, Claude launchers, Claude `settings.json` merging, `@LIFEOS` imports, user-tree/symlink operations, launchd, or Pulse. They are not HALOS-on-Hermes adapters.
+Never invoke `DeployCore`, `DeployComponents`, `InstallHooks`, `ActivateImports`, the upstream shell installer, Claude launchers, Claude `settings.json` merging, `@LIFEOS` imports, user-tree/symlink operations, launchd, or the standalone Pulse daemon. They are not HALOS-on-Hermes adapters.
 
 The optional plugin provides only its documented explicit tools, passive evidence hooks, and commands. It does not automatically inject a constitution, identity, policy, scheduling, phase advancement, or agent control.
+
+## Desktop dashboard
+
+The optional LifeOS plugin includes Pulse for Hermes Desktop. See [the Desktop guide](../pulse-desktop/README.md). Leave the interview and source selection to the principal. Never start the standalone daemon during installation.
 
 ## Final handoff
 

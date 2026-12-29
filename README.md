@@ -20,7 +20,7 @@
 ---
 
 > [!IMPORTANT]
-> This repository supports **Hermes Agent only**. It is a portable port of the public LifeOS system, not the upstream Claude Code installer. It does not install or emulate the retired Claude-specific runtime, Pulse, launchd services, hidden filesystem memory, personal data, or scheduled jobs.
+> **[Pulse for Hermes Desktop](pulse-desktop/README.md)** ships with the optional LifeOS plugin. This fork merges upstream LifeOS 10.0.311.1 and builds all 62 dashboard routes from its React source. Hermes provides local goals, usage, skills and read-only TELOS data. Unconnected integrations show sample data or an unavailable state. The standalone daemon stays off.
 
 ## What this is
 
@@ -52,7 +52,7 @@ The installer is consent-gated. Reading the installation skill does **not** auth
 ### 1. Give the agent this URL
 
 ```text
-https://github.com/AronAxe/lifeos-for-hermes/blob/fix/hermes-install-readiness/LifeOS/SKILL.md
+https://github.com/Fendrel-/lifeos-for-hermes/blob/main/LifeOS/SKILL.md
 ```
 
 This is the current verified public installation entrypoint. The agent must clone the complete repository branch because the installer, plugin, and skill library are stored beside `LifeOS/SKILL.md`.
@@ -61,7 +61,7 @@ This is the current verified public installation entrypoint. The agent must clon
 
 ```text
 Install Life OS for Hermes from this public repository. Clone the complete
-fix/hermes-install-readiness branch, then read and follow LifeOS/SKILL.md.
+main branch, then read and follow LifeOS/SKILL.md.
 Identify the intended HERMES_HOME, show me the complete dry-run first, and
 obtain my explicit consent before importing files, enabling the lifeos plugin,
 or applying any settings. Verify every approved change when finished.
@@ -86,8 +86,8 @@ A vague “continue” is not approval for an unreviewed side effect.
 The agent-led route is recommended because it enforces the decision boundaries. If you prefer to operate the commands yourself, clone the verified branch:
 
 ```bash
-git clone --branch fix/hermes-install-readiness --single-branch \
-  https://github.com/AronAxe/lifeos-for-hermes.git
+git clone --branch main --single-branch \
+  https://github.com/Fendrel-/lifeos-for-hermes.git
 cd lifeos-for-hermes
 ```
 

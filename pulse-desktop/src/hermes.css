@@ -1,0 +1,47 @@
+.desktop-bar,.desktop-notice{display:flex;align-items:center;gap:6px;padding:6px 16px;background:var(--midnight,#101321);color:var(--slate,#b4bacb);border-bottom:1px solid color-mix(in srgb,currentColor 17%,transparent);font-size:13px;line-height:1.3;flex-wrap:wrap}
+.desktop-bar button,.desktop-bar select,.desktop-notice button,.desktop-scrim button{display:inline-flex;align-items:center;gap:6px;color:inherit;background-color:transparent;padding:6px;border-radius:6px;cursor:pointer}
+.desktop-bar option{background:var(--midnight);color:var(--halo)}
+.desktop-bar select,.desktop-bar .desktop-goals{color:var(--halo);font-weight:600}
+.desktop-bar button:hover,.desktop-bar select:hover,.desktop-scrim button:hover{background:color-mix(in srgb,currentColor 10%,transparent)}
+.desktop-bar button:disabled{opacity:.4;cursor:default}
+.desktop-notice {justify-content:space-between;color:var(--warn)}
+.desktop-empty{padding:48px;color:var(--halo)}
+.desktop-empty button{text-decoration:underline}
+.desktop-scrim{position:fixed;inset:0;z-index:2147483646;display:grid;place-items:center;background:#0009}
+.desktop-scrim section{width:min(92vw,510px);background:var(--midnight);color:var(--halo);padding:20px;border:1px solid var(--slate);border-radius:14px}
+.desktop-scrim h2{font-size:22px}
+.desktop-scrim button{float:right}
+.desktop-scrim textarea{padding:12px;border:1px solid var(--slate);margin-top:16px;color:inherit;width:100%;height:120px;background:transparent;border-radius:8px}
+@media(max-width:520px){.desktop-bar{padding:5px}.desktop-bar select{width:110px}.desktop-origin{order:5;width:100%;padding-left:9px;font-size:12px}}
+
+.desktop-origin{color:var(--ash);font-weight:600}
+.hermes-life {max-width:1140px;margin:0 auto;padding:clamp(18px,3vw,40px);font-size:15px;line-height:1.45;color:var(--ash);--edge:color-mix(in srgb,var(--ash) 22%,transparent);--hot:var(--hand,#b4ef71)}
+.hermes-life h1,.hermes-life h2,.hermes-life .row>button:first-child {color:var(--halo);font-weight:600}
+.hermes-life h1,.hermes-life .row,.hermes-life header,.hermes-life button,.hermes-life .controls,.hermes-life h3{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.hermes-life h1{font-size:clamp(24px,3vw,35px)}
+.hermes-life h2{font-size:23px}
+.hermes-life header,.hermes-life .row{justify-content:space-between}
+.hermes-life .surface,.hermes-life input,.hermes-life textarea,.hermes-life select,.hermes-life button{border-radius:10px;border:1px solid var(--edge);background:color-mix(in srgb,var(--midnight) 88%,var(--ash) 5%);padding:9px 13px;color:var(--halo)}
+.hermes-life .surface{padding:20px 23px;margin:16px 0}
+.hermes-life button{cursor:pointer}
+.hermes-life button:hover,.hermes-life select:hover{border-color:var(--hot)}
+.hermes-life :focus-visible{outline:2px solid var(--hot);outline-offset:3px}
+.hermes-life button.action{background:color-mix(in srgb,var(--hot) 12%,var(--midnight));color:var(--hot);border-color:color-mix(in srgb,var(--hot) 55%,transparent);font-weight:700}
+.hermes-life button:disabled{opacity:.5;cursor:wait}
+.hermes-life .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:22px 0}
+.hermes-life .metrics .surface{margin:0}
+.hermes-life .metrics strong{font-size:26px;display:block;color:var(--halo);font-variant-numeric:tabular-nums}
+.hermes-life .metrics span,.hermes-life footer{font-size:13px;color:var(--ash)}
+.hermes-life .controls input,.hermes-life .row input,.hermes-life .row>button:first-child{flex:auto;min-width:80px}
+.hermes-life .row>button:first-child{font-size:19px;border:0;padding:0;background:transparent;text-align:left}
+.hermes-life .row>button:first-child:hover{color:var(--hot)}
+.hermes-life .criterion{padding:13px 0;border-top:1px solid var(--edge)}
+.hermes-life article,.hermes-life .criterion{overflow-wrap:anywhere}
+.hermes-life p,.hermes-life h3{margin:6px 0 12px}
+.hermes-life label{display:block;margin:14px 0}
+.hermes-life label input,.hermes-life textarea{display:block;width:100%;margin-top:6px}
+.hermes-life [role=alert]{color:var(--warn)}
+.hermes-life progress{width:100%;height:6px;accent-color:var(--hot)}
+.hermes-life footer button{display:inline-flex;margin:10px 0 10px 15px}
+.hermes-life .empty{text-align:center;padding-block:40px}
+@media(max-width:760px){.hermes-life .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.hermes-life .surface{padding:12px}}

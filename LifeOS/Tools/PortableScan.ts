@@ -125,6 +125,9 @@ export const RULES: Rule[] = [
  * in `LifeOS/install/CLAUDE_LEGACY.md` and are deliberately not scanned.
  */
 export const LEGACY_PREFIXES = [
+  // Immutable upstream source mirror. The Hermes importer never deploys this
+  // tree. Scan the adapter, build scripts and shipped plugin independently.
+  "upstream/",
   "LifeOS/install/LIFEOS/ALGORITHM/",
   "LifeOS/install/LIFEOS/DOCUMENTATION/",
   "LifeOS/install/LIFEOS/PULSE/",

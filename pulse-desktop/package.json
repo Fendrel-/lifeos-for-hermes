@@ -1,0 +1,14 @@
+{
+  "name": "lifeos-hermes-desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "smoke": "node test/smoke.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.3",
+    "playwright": "1.58.2"
+  }
+}

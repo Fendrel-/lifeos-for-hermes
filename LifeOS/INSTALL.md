@@ -1,6 +1,6 @@
 # Install HALOS on Hermes
 
-HALOS is the Hermes-native port of LifeOS doctrine. This repository supports **Hermes only**. It does not install the upstream Claude Code runtime, Pulse, launchd services, a user filesystem tree, or any hidden context system.
+HALOS is the Hermes-native port of LifeOS doctrine. This repository supports **Hermes only**. It does not install the upstream Claude Code runtime, the standalone Pulse daemon, launchd services, a user filesystem tree, or any hidden context system.
 
 ## Agent-first route
 
@@ -81,3 +81,8 @@ The TELOS source is a **principal-supplied configured path**. General knowledge 
 Do not invoke `DeployCore`, `DeployComponents`, `InstallHooks`, `ActivateImports`, Claude launchers, `settings.json` mergers, `@LIFEOS` imports, user-tree/symlink operations, or launchd/Pulse services. They are upstream mechanisms, not HALOS-on-Hermes adapters.
 
 For the installed skill’s assistant-facing workflow, see [`install/skills/LifeOS/INSTALL.md`](install/skills/LifeOS/INSTALL.md). That file and this guide describe the same supported installation contract.
+
+
+## Pulse in Hermes Desktop
+
+The optional LifeOS plugin ships an offline Pulse dashboard. After enabling the agent plugin, restart Desktop and enable the Desktop plugin under Settings → Plugins. Choose Pulse from the sidebar. The [Desktop guide](../pulse-desktop/README.md) explains which sources are connected and how to configure a read-only TELOS folder when ready.

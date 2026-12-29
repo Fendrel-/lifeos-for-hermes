@@ -544,7 +544,16 @@ export function formatReport(plan: Plan, skillsDir: string, dryRun: boolean): st
 
 // ── Entrypoint ───────────────────────────────────────────────────────────────
 function main(): void {
-  const dryRun = process.argv.includes("--dry-run");
+  const flags = process.argv.slice(2);
+  if (flags.includes("--help") || flags.includes("-h")) {
+    console.log("Usage: bun LifeOS/Tools/ImportSkills.ts [--dry-run]");
+    return;
+  }
+  if (flags.some(flag => flag !== "--dry-run")) {
+    console.error("Unknown argument. Run with --help to see available options.");
+    process.exit(2);
+  }
+  const dryRun = flags.includes("--dry-run");
   const home = homedir();
   const skillsDir = getHarnessSkillsDir("hermes", home);
 
