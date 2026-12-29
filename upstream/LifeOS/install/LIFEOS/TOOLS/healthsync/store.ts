@@ -1,6 +1,10 @@
+import { principalTimezone } from "../lib/Timezone";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, renameSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { invariant } from "../Invariant";
+import { atomicWrite, withLock } from "../lib/Boundary";
+import { safeFetch, type SafeFetchOptions } from "../lib/SafeFetch";
+import { dirname, join, resolve } from "node:path";
 import type {
   Ctx,
   DayFile,
@@ -8,21 +12,28 @@ import type {
   SyncState,
   TokenStore,
 } from "./types";
+import { getClaudeDir, lifeosPath } from "../Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { parseEnv as parseEnvFromFile } from "../Env"; // public issue #2100, @bowlax: unified parser
 
-const HOME = process.env.HOME || "";
-const ENV_PATH = join(HOME, ".claude", ".env");
-const STATE_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "STATE");
-const DATA_DIR = join(HOME, ".claude", "LIFEOS", "USER", "HEALTH", "DATA");
-const OBS_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "OBSERVABILITY");
+const ENV_PATH = join(getClaudeDir(), ".env");
+const STATE_DIR = lifeosPath("MEMORY", "STATE");
+const DATA_DIR = lifeosPath("USER", "HEALTH", "DATA");
+const OBS_DIR = lifeosPath("MEMORY", "OBSERVABILITY");
 const TOKENS_PATH = join(STATE_DIR, "healthsync-tokens.json");
 const STATE_PATH = join(STATE_DIR, "healthsync-state.json");
 
+// Everything this module writes is private (tokens, health records, state,
+// logs): directories are created 0700 and files 0600 AT CREATION, never
+// chmod'd after the write.
+const PRIVATE_DIR_MODE = 0o700;
+const PRIVATE_FILE_MODE = 0o600;
+
 function ensureParent(path: string): void {
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true, mode: PRIVATE_DIR_MODE });
 }
 
 function ensureDir(path: string): void {
-  mkdirSync(path, { recursive: true });
+  mkdirSync(path, { recursive: true, mode: PRIVATE_DIR_MODE });
 }
 
 function stripQuotes(value: string): string {
@@ -36,13 +47,40 @@ function stripQuotes(value: string): string {
   return trimmed;
 }
 
-export function dayKeyLA(epochMs: number): string {
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The IANA zone that defines a "day" for health data.
+ *
+ * Sleep and activity days are wall-clock local, so a hardcoded zone silently
+ * misfiled every record for anyone outside Pacific time — and shifted the
+ * boundary for the principal too while traveling. Resolution order is explicit
+ * override, then principalTimezone() (location fix, config, machine zone).
+ * public issue #1762, @jacobo-ortiz
+ *
+ * The sync can inherit the host timezone while the configured location uses
+ * a different one. Prefer the location so daily readings follow its calendar.
+ */
+export function resolveTimeZone(): string {
+  const override = process.env.LIFEOS_HEALTH_TZ?.trim();
+  if (override && isValidTimeZone(override)) return override;
+  return principalTimezone();
+}
+
+export function dayKey(epochMs: number, timeZone: string = resolveTimeZone()): string {
   if (!Number.isFinite(epochMs)) {
     throw new Error("epochMs must be finite");
   }
 
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles",
+    timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -54,17 +92,17 @@ export function dayKeyLA(epochMs: number): string {
   const key = `${year}-${month}-${day}`;
 
   if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) {
-    throw new Error("failed to build LA day key");
+    throw new Error(`failed to build day key for ${timeZone}`);
   }
 
   return key;
 }
 
-export function isoNowLA(d: Date): string {
-  // Convert the LA wall-clock parts, then compare them with UTC to derive the
+export function isoNow(d: Date, timeZone: string = resolveTimeZone()): string {
+  // Convert the local wall-clock parts, then compare them with UTC to derive the
   // correct DST-aware offset for that instant.
   const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Los_Angeles",
+    timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -77,7 +115,7 @@ export function isoNowLA(d: Date): string {
   const getPart = (type: string): string => {
     const value = parts.find((part) => part.type === type)?.value;
     if (value === undefined) {
-      throw new Error(`missing ${type} while formatting LA timestamp`);
+      throw new Error(`missing ${type} while formatting ${timeZone} timestamp`);
     }
     return value;
   };
@@ -105,29 +143,14 @@ export function isoNowLA(d: Date): string {
   return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${offsetHour}:${offsetMinute}`;
 }
 
-export function parseEnv(text: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) {
-      continue;
-    }
+// Historical names, kept so existing call sites read unchanged. They are no
+// longer LA-specific — both resolve the zone at call time. public issue #1762
+export const dayKeyLA = dayKey;
+export const isoNowLA = isoNow;
 
-    const cleaned = line.startsWith("export ") ? line.slice("export ".length).trim() : line;
-    const equalsAt = cleaned.indexOf("=");
-    if (equalsAt <= 0) {
-      continue;
-    }
-
-    const key = cleaned.slice(0, equalsAt).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
-      continue;
-    }
-
-    env[key] = stripQuotes(cleaned.slice(equalsAt + 1));
-  }
-  return env;
-}
+// Re-export the unified parseEnv from Env.ts (public issue #2100, @bowlax).
+// Removed duplicate parser; the consolidated version in Env.ts handles CRLF + export prefix.
+export const parseEnv = parseEnvFromFile;
 
 export async function readEnvFile(path: string): Promise<Record<string, string>> {
   try {
@@ -157,17 +180,18 @@ export async function readJsonSafe<T>(path: string, fallback: T): Promise<T> {
   }
 }
 
-export async function writeJson(path: string, obj: unknown): Promise<void> {
-  ensureParent(path);
-  // Atomic: write-temp + rename so a crash mid-write never corrupts tokens/state.
-  const tmp = `${path}.tmp-${process.pid}`;
-  await Bun.write(tmp, `${JSON.stringify(obj, null, 2)}\n`);
-  renameSync(tmp, path);
+function writeJsonSync(path: string, obj: unknown): void {
+  invariant(path.length > 0, "writeJson: empty path");
+  atomicWrite(resolve(path), `${JSON.stringify(obj, null, 2)}\n`);
 }
 
+export async function writeJson(path: string, obj: unknown): Promise<void> {
+  writeJsonSync(path, obj);
+}
+
+/** Kept for existing callers; writeJson is now always private. */
 export async function writeJson0600(path: string, obj: unknown): Promise<void> {
   await writeJson(path, obj);
-  chmodSync(path, 0o600);
 }
 
 export async function loadState(ctx: Ctx): Promise<SyncState> {
@@ -182,8 +206,33 @@ export async function loadTokens(ctx: Ctx): Promise<TokenStore> {
   return readJsonSafe<TokenStore>(ctx.tokensPath, {});
 }
 
-export async function saveTokens(ctx: Ctx, t: TokenStore): Promise<void> {
-  await writeJson0600(ctx.tokensPath, t);
+function updateTokens(ctx: Ctx, update: (current: TokenStore) => boolean): void {
+  ensureParent(ctx.tokensPath);
+  withLock(`${ctx.tokensPath}.lock`, () => {
+    let current: TokenStore = {};
+    try {
+      current = JSON.parse(readFileSync(ctx.tokensPath, "utf8")) ?? {};
+    } catch (error) {
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (update(current)) writeJsonSync(ctx.tokensPath, current);
+  });
+}
+
+/** Merge only the providers included in this update. */
+export async function saveTokens(ctx: Ctx, patch: TokenStore): Promise<void> {
+  updateTokens(ctx, (current) => {
+    Object.assign(current, patch);
+    return true;
+  });
+}
+
+export function invalidateEightSleepToken(ctx: Ctx, rejectedToken: string): void {
+  updateTokens(ctx, (current) => {
+    if (current.eightsleep?.access_token !== rejectedToken) return false;
+    delete current.eightsleep;
+    return true;
+  });
 }
 
 export async function writeDayFile(
@@ -203,7 +252,14 @@ export async function writeDayFile(
 
 export async function appendJsonl(path: string, obj: unknown): Promise<void> {
   ensureParent(path);
-  appendFileSync(path, `${JSON.stringify(obj)}\n`);
+  // appendFileSync applies its mode only when it creates the file. A log written by an earlier version may be
+  // broader than 0600, so it is tightened (never loosened) before this line goes in.
+  try {
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, PRIVATE_FILE_MODE);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  appendFileSync(path, `${JSON.stringify(obj)}\n`, { mode: PRIVATE_FILE_MODE });
 }
 
 export async function buildCtx(): Promise<Ctx> {
@@ -267,20 +323,74 @@ export async function withTimeout<T>(p: Promise<T>, ms: number, label: string): 
   }
 }
 
+/**
+ * Test seam for timedFetch: a resolver, extra trust roots, a non-public class to allow, or SafeFetch's own
+ * transport seam. Production never sets it, so every healthsync request is public-only. Tests that run a local
+ * server opt into loopback here and restore it afterwards.
+ */
+export const timedFetchSeam: Pick<SafeFetchOptions, "resolve" | "allow" | "tls" | "transport"> = {};
+
+/**
+ * Every healthsync request goes through SafeFetch (S122, ISA 20261015-security-p1-batch2): the host is resolved
+ * once, every address must be public, the connection is pinned to the checked address, and each redirect hop is
+ * checked again. `ms` is SafeFetch's deadline for the whole call, headers and body, so a body that stalls after
+ * the headers is aborted at the same deadline.
+ *
+ * Round 2: SafeFetch awaits the host's DNS answer before it looks at its deadline (SafeFetch.ts checkDestination),
+ * so a resolver that never answers held the call open past `ms`. timedFetch owns its deadline: the same signal goes
+ * to SafeFetch as the caller's signal (so headers, body and every hop stop on it) and the whole call is raced
+ * against it, so timedFetch settles by `ms` whatever SafeFetch is still awaiting. A call it abandons cannot send
+ * afterwards: SafeFetch checks the (now aborted) signal before it opens any connection.
+ */
 export async function timedFetch(
   url: string,
   init: RequestInit | undefined,
   ms: number,
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-
+  const deadline = AbortSignal.timeout(ms);
+  const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+  // Login/OAuth credentials may be in the body, where redirect header stripping cannot protect them.
+  const headers = new Headers(init?.headers);
+  const authenticated = init?.body != null || headers.has("authorization") || headers.has("cookie") || headers.has("proxy-authorization");
+  const call = safeFetch(
+    url,
+    { ...init, ...(authenticated ? { redirect: "error" } : {}), signal },
+    { ...timedFetchSeam, httpsOnly: authenticated, timeoutMs: ms },
+  );
+  if (signal.aborted) { call.catch(() => {}); throw signal.reason; }
+  let onAbort = () => {};
+  const expired = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? new Error(`timedFetch: ${url} did not answer within ${ms} ms`));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
   try {
-    return await fetch(url, {
-      ...init,
-      signal: controller.signal,
-    });
+    return await Promise.race([call, expired]);
   } finally {
-    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+    // The losing side settles later or never; neither may surface as an unhandled rejection.
+    call.catch(() => {});
+    expired.catch(() => {});
   }
+}
+
+
+/** Test seam for timedReadRetry: the pause between the two tries. */
+export const retrySeam = { pauseMs: 1_000 };
+
+/**
+ * Retry a read once on timeout, connection failure, or 5xx so a transient failure
+ * does not mark the source unavailable until the next sync. Return other responses
+ * as received. Writes use a separate path to avoid sending them twice.
+ */
+export async function timedReadRetry(url: string, init: RequestInit | undefined, attemptMs: number): Promise<Response> {
+  invariant(init?.method === undefined || init.method === "GET", `timedReadRetry: only a GET may be sent twice, got ${init?.method}`);
+  try {
+    const first = await timedFetch(url, init, attemptMs);
+    if (first.status < 500) return first;
+    await first.body?.cancel().catch(() => {});
+  } catch {
+    // a timeout or a refused connection: fall through to the one second try
+  }
+  if (retrySeam.pauseMs > 0) await Bun.sleep(retrySeam.pauseMs);
+  return timedFetch(url, init, attemptMs);
 }

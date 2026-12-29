@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /**
+ * @version 1.0.1.3
  * GenerateKnowledgeSchemaDoc — regenerate `MEMORY/KNOWLEDGE/_schema.md` FROM
  * `KnowledgeSchema.ts`, so the human-readable schema doc is derived from the code
  * and can never drift from it (the two-homes drift that produced three dialects
@@ -13,17 +14,26 @@
  *   bun GenerateKnowledgeSchemaDoc.ts --stdout   # print, don't write
  */
 
-import { writeFileSync } from "node:fs";
-import { resolve as pathResolve } from "node:path";
+import { writeFileSync, mkdirSync } from "node:fs";
+import { resolve as pathResolve, dirname } from "node:path";
 import { homedir } from "node:os";
+import { getLifeosDir } from "./Paths";
 import {
   ENVELOPE, CANONICAL_TYPES, TYPE_TO_DIR, PER_TYPE_REQUIRED,
   RELATION_VOCAB, SOURCE_KINDS, STATUS_VALUES, SCHEMA_VERSION,
 } from "./KnowledgeSchema";
 
-const OUT = pathResolve(homedir(), ".claude/LIFEOS/MEMORY/KNOWLEDGE/_schema.md");
+// Resolve through the shared resolver, not homedir(): hardcoding the home
+// profile here meant a sandbox/scratch-configRoot install silently wrote its
+// schema doc into the REAL ~/.claude profile on any machine that had one, and
+// ENOENT'd on any machine that didn't
+// (discussion #1900 finding 2, @Patrickraveaux).
+const OUT = pathResolve(getLifeosDir(), "MEMORY/KNOWLEDGE/_schema.md");
 
-function render(): string {
+/** Absolute path of the generated doc — importers compare against it. */
+export const SCHEMA_DOC_PATH = OUT;
+
+export function render(): string {
   const L: string[] = [];
   L.push("---");
   L.push('title: "Knowledge Archive Schema"');
@@ -69,6 +79,11 @@ function render(): string {
     L.push(`| \`${t}\` | ${extra.length ? extra.map((k) => `\`${k}\``).join(", ") : "— (envelope only)"} |`);
   }
   L.push("");
+  // The waiver lives in validate(), not in the PER_TYPE_REQUIRED table this
+  // generator reads, so it has to be stated here or the doc would declare a
+  // requirement the linter does not enforce. (public PR #1684, @elhoim)
+  L.push("**Waived for internal notes.** A note with `source_kind: internal` has no external origin — it *is* the primary artifact (an own-prose capture, a design decision, a corpus this system built). Demanding a `source_url` of it asks for a URL that cannot exist, so the `source_*` requirements above are skipped when `source_kind` is `internal`. Externally-sourced notes still must carry their provenance.");
+  L.push("");
   L.push("A note missing an optional per-type source field (e.g. a research note with no `source_url`) is **envelope-conformant but incomplete** — Lint reports it as an enrichment gap, not a schema failure.");
   L.push("");
 
@@ -79,6 +94,11 @@ function render(): string {
   L.push(`- **\`related.type\`** (closed-but-curated): ${RELATION_VOCAB.map((s) => `\`${s}\``).join(" · ")}`);
   L.push("");
   L.push("Bookmarks are NOT a type: an unprocessed saved URL is `status: inbox` + `source_kind: bookmark` on the type it will become; `ingest` promotes it.");
+  L.push("");
+  // public PR #2042, @hjbrandt — the two types the old four-type lists never explained.
+  L.push("A `book` note is about a book. The book is the thing you would look up later. One insight you took from a book is its own note, usually `type: idea`, with the book credited in `source_author` and `source_name`.");
+  L.push("");
+  L.push("A `blog` note is the post itself: the article's own text, archived whole. A note about what a post taught you is its own type, usually `idea`, with `source_kind: blog` carrying the provenance.");
   L.push("");
 
   L.push("## Querying");
@@ -95,7 +115,7 @@ function render(): string {
   L.push("");
   L.push("## Rationale & History");
   L.push("");
-  L.push("Design + the three-dialect migration that produced this contract: `LIFEOS/MEMORY/WORK/20260704-knowledge-schema-upgrade-design/DESIGN.md`.");
+  L.push("This contract is the product of a three-dialect migration design pass.");
   L.push("");
   return L.join("\n");
 }
@@ -103,8 +123,14 @@ function render(): string {
 function main() {
   const doc = render();
   if (process.argv.includes("--stdout")) { console.log(doc); return; }
+  // Fresh installs have no KNOWLEDGE dir yet — without this the generator
+  // exits 1 mid-deploy (discussion #1900 finding 2, @Patrickraveaux).
+  mkdirSync(dirname(OUT), { recursive: true });
   writeFileSync(OUT, doc, "utf8");
   console.log(`✓ wrote ${OUT.replace(homedir(), "~")} (${doc.split("\n").length} lines, generated from KnowledgeSchema.ts)`);
 }
 
-main();
+// Guarded so the doc-integrity handler can import `render()` without the
+// generator writing as a side effect of the import (public PR #1685, @elhoim —
+// which spawned a subprocess to dodge exactly this). CLI behaviour is unchanged.
+if (import.meta.main) main();

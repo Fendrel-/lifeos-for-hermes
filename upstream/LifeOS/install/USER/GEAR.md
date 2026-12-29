@@ -1,6 +1,6 @@
 ---
 last_updated: 2026-01-01
-convention: pai-freshness-v1
+convention: lifeos-freshness-v1
 provenance: template
 ---
 
@@ -57,7 +57,7 @@ _TODO: desk, chair, lighting, keyboard, mouse._
 | **Lighting** | (brand) | (count / hub) |
 | **Cameras** | (brand) | (count / integration) |
 
-_TODO: sensors, locks, thermostats, hubs. The `_NETWORK` skill can populate a device topology that the Assets tab reads._
+_TODO: sensors, locks, thermostats, hubs. A network skill can populate a device topology that the Assets tab reads._
 
 ## House
 
@@ -73,7 +73,10 @@ _TODO: wallet, phone, watch, bag, keys, pen._
 
 ## Coffee
 
-_TODO: grinders, brewers, kettle, scale — if coffee is your thing._
+_TODO: grinders, brewers, kettle, scale — if coffee is your thing. The coffee skill reads this table: one row per piece, with grind settings and brew defaults in Notes._
+
+| Gear | Type | Notes |
+|------|------|-------|
 
 ## Car
 

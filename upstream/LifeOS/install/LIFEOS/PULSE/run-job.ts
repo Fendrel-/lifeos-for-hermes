@@ -3,13 +3,14 @@
  * Manually run a specific Pulse job by name.
  * Usage: bun run run-job.ts <job-name>
  */
+import "../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { join } from "path"
 import { readFileSync } from "fs"
+import { getEnvPath, getLifeosDir } from "../TOOLS/Paths"
 
-// Load .env
-const envPath = join(process.env.HOME ?? "~", ".claude", ".env")
+// Load the install's .env
 try {
-  const envContent = readFileSync(envPath, "utf-8")
+  const envContent = readFileSync(getEnvPath(), "utf-8")
   for (const line of envContent.split("\n")) {
     const trimmed = line.trim()
     if (!trimmed || trimmed.startsWith("#")) continue
@@ -31,7 +32,7 @@ if (!jobName) {
   process.exit(1)
 }
 
-const PULSE_DIR = join(process.env.HOME ?? "~", ".claude", "LIFEOS", "PULSE")
+const PULSE_DIR = join(getLifeosDir(), "PULSE")
 const config = await loadConfig(PULSE_DIR)
 const job = config.jobs.find((j) => j.name === jobName)
 if (!job) {

@@ -10,7 +10,9 @@
 
   Behavior:
     Runs CodexUpdate.ts daily at 04:00 (StartCalendarInterval).
-    No RunAtLoad — avoids reinstalling the codex global on every login.
+    RunAtLoad true — safe since CodexUpdate.ts skips when already at the
+    registry's latest (public issue #1513, @xmasyx); catches up a missed
+    04:00 when the machine slept through it.
     Crash-loop rate-limited (ThrottleInterval 60s).
     stdout/stderr captured to MEMORY/STATE/com.lifeos.codexupdate.log.
 -->
@@ -34,6 +36,9 @@
     <integer>0</integer>
   </dict>
 
+  <key>RunAtLoad</key>
+  <true/>
+
   <key>ThrottleInterval</key>
   <integer>60</integer>
 
@@ -49,7 +54,8 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>{{BUN_DIR}}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <!-- {{BUN_GLOBAL_BIN}} = `bun pm bin -g`, where `bun install -g` puts codex; differs from BUN_DIR on Homebrew bun (public issue #1939, @mj-deving) -->
+    <string>{{BUN_DIR}}:{{BUN_GLOBAL_BIN}}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>HOME</key>
     <string>{{HOME}}</string>
   </dict>

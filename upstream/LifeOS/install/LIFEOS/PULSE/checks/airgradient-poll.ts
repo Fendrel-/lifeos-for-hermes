@@ -3,18 +3,26 @@
  * AirGradient Poller — Script-type job
  *
  * Polls the AirGradient cloud API for current readings across all monitors
- * registered on {{PRINCIPAL_NAME}}'s place ({{PRINCIPAL_LOCATION}}, ID {{AIRGRADIENT_DEVICE_ID}}). Writes the full payload
- * to latest.json (cache) and appends per-monitor rows to history.jsonl
- * (rolling history). Zero AI cost.
+ * registered on the principal's account (AIRGRADIENT_TOKEN in .env). Writes
+ * the full payload to latest.json (cache) and appends per-monitor rows to
+ * history.jsonl (rolling history). Zero AI cost.
+ *
+ * The cron entry for this lives in LIFEOS/USER/CONFIG/PULSE.user.toml, not
+ * PULSE.toml — it only makes sense on installs that own AirGradient sensors
+ * (public issue #1504, @tzioup: it shipped default-on and polled forever on
+ * installs with nothing to poll).
  *
  * Output: NO_ACTION on success, or a one-line error message.
  */
 
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { join } from "node:path"
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } from "node:fs"
+import { homedir } from "node:os";
+import { claudeDirFor } from "../../TOOLS/Paths";
 
-const HOME = process.env.HOME ?? ""
-const CACHE_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "_AIRGRADIENT")
+const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
+const CACHE_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS", "MEMORY", "_AIRGRADIENT")
 const LATEST = join(CACHE_DIR, "latest.json")
 const HISTORY = join(CACHE_DIR, "history.jsonl")
 
@@ -23,7 +31,7 @@ const API_BASE = "https://api.airgradient.com/public/api/v1"
 // Bun auto-loads .env from CWD only; Pulse cron runs from LIFEOS/PULSE/, so the
 // symlink at ~/.claude/.env isn't picked up. Read it directly if env is empty.
 function loadTokenFromDotenv(): string | null {
-  const envPath = join(HOME, ".claude", ".env")
+  const envPath = join(claudeDirFor(process.env, HOME), ".env")
   if (!existsSync(envPath)) return null
   try {
     const raw = readFileSync(envPath, "utf8")
@@ -114,5 +122,7 @@ async function main() {
 
 main().catch((err) => {
   console.error(`airgradient-poll error: ${err instanceof Error ? err.message : err}`)
-  console.log("NO_ACTION")
+  // A crash is not health: exit nonzero so Pulse counts the failure and the
+  // breaker can trip (it retries after its cooldown). public PR #2208, @pai-scaffolde
+  process.exitCode = 1
 })

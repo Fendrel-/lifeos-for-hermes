@@ -52,16 +52,26 @@ export interface ConduitInsight {
 }
 
 /** Build a bounded, metadata-only summary of the day's events for the prompt. */
-function summarize(events: ConduitEvent[]): { text: string; since: string | null } {
+// Event stamps mix `Z` (toISOString) and local offsets (git %aI): order by
+// instant, never by string; an unparseable stamp never wins.
+// public issue #2170, @pybe
+const instant = (ts: string): number => {
+  const n = Date.parse(ts);
+  return Number.isNaN(n) ? -Infinity : n;
+};
+
+export function summarize(events: ConduitEvent[]): { text: string; since: string | null } {
   const appMin = new Map<string, number>();
   const subjects: string[] = [];
   const slugs = new Set<string>();
+  const prTitles: string[] = [];
   let commits = 0;
   let sessions = 0;
+  let prs = 0;
   let since: string | null = null;
 
   for (const e of events) {
-    if (since === null || e.ts > since) since = e.ts;
+    if (since === null || instant(e.ts) > instant(since)) since = e.ts;
     if (e.type === "app-focus" && e.app) {
       const sec = Number(e.detail?.intervalSec) || 120;
       appMin.set(e.app, (appMin.get(e.app) ?? 0) + sec / 60);
@@ -73,6 +83,10 @@ function summarize(events: ConduitEvent[]): { text: string; since: string | null
       sessions++;
       const s = e.detail?.lastSlug;
       if (typeof s === "string") slugs.add(s);
+    } else if (e.type === "github-pr") {
+      prs++;
+      const t = e.detail?.title;
+      if (typeof t === "string" && t && prTitles.length < MAX_SUBJECTS) prTitles.push(t);
     }
   }
 
@@ -85,6 +99,7 @@ function summarize(events: ConduitEvent[]): { text: string; since: string | null
     `Foreground apps today (minutes): ${apps.join(", ") || "(none)"}`,
     `LifeOS coding sessions: ${sessions}${slugs.size ? `; recent slugs: ${[...slugs].slice(0, MAX_SLUGS).join(", ")}` : ""}`,
     `Git commits: ${commits}${subjects.length ? `; subjects: ${subjects.join(" | ")}` : ""}`,
+    `Pull requests: ${prs}${prTitles.length ? `; titles: ${prTitles.join(" | ")}` : ""}`,
   ].join("\n");
 
   return { text, since };
@@ -184,6 +199,7 @@ export async function buildInsight(date: string): Promise<ConduitInsight> {
     // is safe headroom. The read is still ONE haiku call/hour; cost is unchanged, and
     // cadence — not speed — is what makes it sustainable. ISC-16 keeps LEVEL=low.
     timeout: 120000,
+    persistSession: false, // one-shot hourly read: nothing resumes it
   });
 
   // Never let a failed read clobber a good one. If inference fails but we already have
@@ -202,7 +218,7 @@ export async function buildInsight(date: string): Promise<ConduitInsight> {
     generatedAt: new Date().toISOString(),
     conduitVersion: CONDUIT_VERSION,
     level: LEVEL,
-    model: res.success ? "haiku-tier" : "(failed)",
+    model: res.success ? (res.executedModel ?? "haiku-tier") : "(failed)",
     since,
     eventsConsidered: events.length,
     narrative,

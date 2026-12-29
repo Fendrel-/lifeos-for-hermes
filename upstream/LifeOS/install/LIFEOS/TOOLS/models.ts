@@ -1,268 +1,411 @@
 #!/usr/bin/env bun
 /**
- * ============================================================================
- * MODELS — single source of truth for model IDs across LifeOS
- * ============================================================================
+ * @version 1.0.5.22
+ * MODELS — the tables code imports when it needs to name a model.
  *
- * WHY THIS EXISTS:
- * Model IDs used to be pinned in scattered files. On a new model release the
- * updates were a manual scramble and drifted silently (e.g. ContextAudit
- * checked for claude-opus-4-7 long after claude-opus-4-8 shipped). This file
- * is the one place that knows current IDs. Consumers either:
- *   (a) use a tier ALIAS ("opus"/"sonnet"/"haiku") — auto-resolves to latest,
- *       no registry needed (preferred — see Pulse manifests, Inference.ts), or
- *   (b) import CURRENT[...] from here when they genuinely need a pinned ID
- *       (e.g. a drift-check that must name the expected latest).
+ * Doctrine lives in PREFERENCES § Model selection and Algorithm §Spend, never here.
+ * This file holds data, not policy.
  *
- * ON A NEW RELEASE: bump CURRENT below (one edit), then `bun UpdateModels.ts
- * --check` confirms nothing else drifted. The _NEWS Anthropic monitor surfaces
- * a proposal when it detects a new model; application is propose-not-auto.
+ * Prefer a tier ALIAS ("opus"/"sonnet"/"haiku"/"fable") everywhere: the `claude` CLI resolves
+ * an alias to the latest model in that tier, so an alias never goes stale and a pinned ID
+ * always will. Import CURRENT only where an exact ID is contractually required — a REST path,
+ * or a drift check that must name the expected latest.
  *
- * NOT IN SCOPE: cross-vendor pins (Forge gpt-5.6-sol, build+audit modes) track their own
- * vendors — recorded here for inventory, never auto-bumped to Claude.
- * ============================================================================
+ * ON A NEW RELEASE nothing is edited by hand: `ModelSync.ts --sync` (daily via
+ * `com.lifeos.modelsync`, and on demand from ModelDriftGuard when a session is
+ * already serving a newer id) reads the public models-overview and pricing pages
+ * and bumps CURRENT + model-pricing.json forward. `ModelSync.ts --check` gates /ic.
  */
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 export type ClaudeTier = "opus" | "sonnet" | "haiku" | "fable";
 
+const TIER_NAMES = ["opus", "sonnet", "haiku", "fable"] as const;
+
+export type ParsedClaudeId = { family: string; tier: ClaudeTier | null; version: [number, number]; date?: string };
+
 /**
- * ============================================================================
- * EFFORT LEVELS — the four-level abstraction over the Claude lineup
- * ============================================================================
- *
- * Consumers name INTENT (max/high/medium/low), never a model name. Two
- * independent edit points keep the system cohesive across model churn:
- *
- *   Layer 1  EFFORT_MODEL  level → tier   edit when the LINEUP changes
- *                                          (a model enters/exits the
- *                                          subscription, or moves rungs)
- *   Layer 2  CURRENT       tier → ID      edit when a VERSION releases
- *
- * NO ROUTING POLICY LIVES HERE (baseline, 2026-07-11, principal directive):
- * which level a given piece of work gets is {{DA_NAME}}'s per-dispatch judgment —
- * no hook injection, no classifier, no tier rubric. This table is the dial
- * behind `Inference.ts --level` and the display labels (statusline,
- * AgentInvocation logging). `medium`/`low` exist so cheap utility calls
- * (classification, summarization, vision triage) have named rungs.
+ * `claude-<family>-<major>[-<minor>][-<yyyymmdd>]`, with any trailing `[1m]`
+ * context suffix stripped. Minor is 1–3 digits so an 8-digit date can never be
+ * read as a minor version (`claude-opus-4-20250514` → 4.0, dated).
  */
+export function parseClaudeId(raw: string): ParsedClaudeId | null {
+  const id = raw.trim().replace(/\[[^\]]*\]$/, "");
+  const m = id.match(/^claude-([a-z]+)-(\d+)(?:-(\d{1,3}))?(?:-(\d{8}))?$/);
+  if (!m) return null;
+  const family = m[1];
+  const tier = (TIER_NAMES as readonly string[]).includes(family) ? (family as ClaudeTier) : null;
+  return { family, tier, version: [Number(m[2]), Number(m[3] ?? 0)], date: m[4] };
+}
+
+/** >0 when `a` is a newer version than `b`; throws on an unparsable id (fail loud). */
+export function cmpClaudeVersion(a: string, b: string): number {
+  const pa = parseClaudeId(a);
+  const pb = parseClaudeId(b);
+  if (!pa || !pb) throw new Error(`cmpClaudeVersion: unparsable id (${a} vs ${b})`);
+  return pa.version[0] - pb.version[0] || pa.version[1] - pb.version[1];
+}
+
+/** Canonical undated id for a family+version ("Claude Haiku 4.5" → claude-haiku-4-5). */
+export function canonicalId(family: string, version: [number, number]): string {
+  return version[1] === 0 ? `claude-${family}-${version[0]}` : `claude-${family}-${version[0]}-${version[1]}`;
+}
+
+/** $/MTok. Generated by ModelSync from the public pricing page — never hand-edited. */
+export type Pricing = { input: number; cacheWrite5m: number; cacheWrite1h: number; cacheRead: number; output: number };
+export const PRICING_PATH = join(import.meta.dir, "model-pricing.json");
+let pricingTable: Record<string, Pricing> | null = null;
+function loadPricing(): Record<string, Pricing> {
+  if (pricingTable) return pricingTable;
+  try { pricingTable = (JSON.parse(readFileSync(PRICING_PATH, "utf8")) as { models: Record<string, Pricing> }).models ?? {}; }
+  catch { pricingTable = {}; }
+  return pricingTable;
+}
+
+export type PriceMatch = { pricing: Pricing; key: string; matchedBy: "exact" | "version" | "tier" };
+
+/**
+ * Price for any served model id: exact row → same family+version (dated ids,
+ * `[1m]` suffix) → the tier's CURRENT row (an id newer than the last sync prices
+ * at its tier's rate until the next sync) → null.
+ */
+export function pricingFor(model: string): PriceMatch | null {
+  const table = loadPricing();
+  const bare = model.trim().replace(/\[[^\]]*\]$/, "");
+  if (table[bare]) return { pricing: table[bare], key: bare, matchedBy: "exact" };
+  const p = parseClaudeId(bare);
+  if (!p) return null;
+  const canon = canonicalId(p.family, p.version);
+  if (table[canon]) return { pricing: table[canon], key: canon, matchedBy: "version" };
+  if (p.tier) {
+    const cur = parseClaudeId(CURRENT[p.tier]);
+    const curKey = cur ? canonicalId(cur.family, cur.version) : CURRENT[p.tier];
+    if (table[curKey]) return { pricing: table[curKey], key: curKey, matchedBy: "tier" };
+  }
+  return null;
+}
+
+/** Intent levels. Consumers name a level, never a model name. */
 export type EffortLevel = "max" | "high" | "medium" | "low";
 
 /**
- * Level → tier binding. THIS IS THE SINGLE EDIT POINT on a lineup change.
- * Example: Fable exits the subscription → `max: "opus"` and every consumer
- * follows; no other code changes. Fable is the top rung (~2× Opus cost), so
- * `max` and `high` are distinct models and the Inference.ts max-fallback
- * (fable→opus) is a genuinely real degraded path.
+ * Level → tier: the ANTHROPIC side of the ladder. THE SINGLE EDIT POINT on a lineup change — if
+ * Fable leaves the subscription, set `max: "opus"` and every consumer follows. `max` and `high`
+ * are distinct models, which is what makes the Inference.ts max→high fallback a real degrade
+ * rather than a no-op.
  *
- * BASELINE (2026-07-11, principal directive — supersedes every prior routing
- * decision in this file's history; see ALGORITHM/changelog.md): model
- * selection is {{DA_NAME}}'s per-dispatch judgment. The saved `/model` default is
- * Fable 5 [1m] (settings.json). No hook injects models (AgentInvocation
- * v1.3.0 observes only), no classifier routes tiers, no rubric maps work to
- * rungs. Unspecified delegate models inherit the session model (harness
- * behavior).
- *
- * CARRIER REALITY — tool-contract facts, not steering. THIS COMMENT IS THE
- * CANONICAL HOME of these facts — prose elsewhere (OPERATIONAL_RULES,
- * Algorithm §Spend) carries one line + a pointer here, never a restatement.
- * Freshness: `CarrierProbe.ts` re-probes end-to-end (dispatch → subagent
- * transcript model read-back) and records to MEMORY/STATE/carrier-probe.json;
- * /ic fails when the probe is stale (>30d) or contradicts DISPATCH_EXECUTES_FABLE.
- *
- * PROBED 2026-07-12 (CarrierProbe.ts first run + manual inheritance leg;
- * evidence = subagent transcript assistant-message model, no fallback blocks).
- * This FLIPPED the 2026-07-07/-11 facts — a harness update fixed dispatch:
- *   - Agent dispatches now execute their model FAITHFULLY: explicit
- *     `model: fable` executed claude-fable-5, and bare inheritance from a
- *     Fable main loop executed claude-fable-5. The old downgrade-to-Opus
- *     behavior is GONE. (History: 07-07/-11 probes showed both paths running
- *     claude-opus-4-8 with a `fallback` block; see git history of this file.)
- *   - Genuine Fable carriers are therefore: the main loop, `Inference.ts
- *     --level max`, AND Agent dispatch. A subagent's self-report is still
- *     NOT evidence — the transcript is.
- *   - VERIFICATION (integrity linchpin): Inference.ts reads the executed
- *     model back from the JSON envelope's modelUsage (verifyExecutedModel —
- *     filters the background haiku pass, takes the highest-output model as
- *     the answer's author, checks its family) and logs any downgrade to
- *     model-verification.jsonl. The system reports what RAN, never what it
- *     requested.
+ * Sonnet is the FLOOR here (PREFERENCES § Routing owns the ladder), and `Router.ts status` fails on a haiku
+ * value: these levels feed wrappers and the Inference fallback. Near-mechanical work dispatches to the Haiku
+ * agent on the low rung of WORK_LADDER below instead.
  */
-
-/** Machine-readable carrier fact: do Agent dispatches execute Fable when asked
- * (explicitly or via inheritance)? CarrierProbe.ts verdicts compare live
- * observation against THIS value; the statusline maps fable-labeled and
- * fable-inherited dispatches to the FABLE rung only when true. Flip ONLY on
- * transcript evidence from a probe run. Last probe: 2026-07-12 (true). */
-export const DISPATCH_EXECUTES_FABLE = true;
 export const EFFORT_MODEL: Record<EffortLevel, ClaudeTier> = {
-  max: "fable",   // top rung (~2× Opus)
+  max: "fable",     // strongest (~2× Opus)
   high: "opus",
-  medium: "sonnet",
-  low: "haiku",
+  medium: "sonnet", // the floor for this table; Haiku carries only the low rung, as an agent (WORK_LADDER)
+  low: "sonnet",
 };
 
 /**
- * THREE DISTINCT "level" dials — don't conflate (this file maps dials 1↔2):
- *   1. MODEL RUNG (EFFORT_MODEL above): which Claude model runs — max|high|medium|low.
- *   2. REASONING EFFORT (HarnessEffort): how hard a model thinks within itself,
- *      Claude-Code-owned (`/effort`/settings/`--effort`); a hook can read but NOT
- *      set the main loop's value. LifeOS runs UNIFORMLY at `high` and emits no other
- *      level (principal directive 2026-07-06); the statusline still shows the full scale.
- *   3. COMPOSITION (ultracode): whether to fan a task into a multi-agent Workflow —
- *      not an effort level; rides on `high`, detected via output-style, orthogonal to 1&2.
+ * Do Agent dispatches execute Fable when asked (explicitly or by inheritance)?
+ * CarrierProbe.ts compares live observation against this value and /ic fails on a stale
+ * (>30d) or contradicted probe. Flip ONLY on transcript evidence — a subagent's self-report
+ * is not evidence. The dated fact lives in MEMORY/STATE/carrier-probe.json (never
+ * restated here); `com.lifeos.modelsync --daily` re-probes when it passes 25d.
  */
+export const DISPATCH_EXECUTES_FABLE = true;
 
-/** Axis 2: the harness reasoning-effort knob (Claude Code `--effort`). */
+/**
+ * Three separate "level" dials — this file maps 1↔2:
+ *   1. MODEL (EFFORT_MODEL): which Claude model runs. The carrier in settings.json runs the
+ *      session; work that earns Fable goes up through a Fable dispatch or the thinking alias
+ *      (`thinkingModel()`), and execution goes down through a tier alias on dispatch.
+ *   2. REASONING EFFORT (HarnessEffort): how hard a model thinks. THIS is the dial that
+ *      moves with the work. Claude Code owns the setting (`/effort`, settings, `--effort`, agent
+ *      frontmatter). Harness effort is set when the session starts (Router ISA R42).
+ *   3. COMPOSITION (ultracode): whether to fan a task into a multi-agent Workflow. Not an
+ *      effort level; orthogonal to 1 and 2.
+ */
 export type HarnessEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 /**
- * MODEL RUNG → REASONING EFFORT (consumed by Inference.ts). Uniformly `high` —
- * every rung thinks at high; the MODEL rung still varies (EFFORT_MODEL).
+ * Models that take a per-message effort change, which keeps the prompt cache. Anthropic's effort
+ * docs (read 2026-11-09) list Fable 5.2, Mythos 5.2, Opus 5.5, Opus 5, Sonnet 5.5 and Haiku 5.5.
+ * Only current models are listed: "Fable" means Fable 5.2 and we never run older versions.
+ * The router changes the carrier's effort only on these (Router ISA R42–R43).
  */
-export const LEVEL_TO_HARNESS_EFFORT: Record<EffortLevel, HarnessEffort> = {
-  max: "high",
-  high: "high",
-  medium: "high",   // effort uniformly high 2026-07-06 (model rung still varies via EFFORT_MODEL)
-  low: "high",
-};
+export const PER_MESSAGE_EFFORT_MODELS: readonly string[] = ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+/** The effort a request runs at when it names none (same docs): medium on Opus 5.5, high on the others. */
+export function defaultEffortFor(model: string): HarnessEffort {
+  return model.replace(/\[1m\]$/i, "") === "claude-opus-5-5" ? "medium" : "high";
+}
+
+/** Default effort for the Inference.ts subprocess lane only — NOT a claim that the
+ *  system runs uniformly at `high`. Interactive effort is driven per-session and
+ *  per-agent (PREFERENCES § Model selection). */
+export const UNIFORM_HARNESS_EFFORT: HarnessEffort = "high";
 
 /** Auto-tracking alias for an effort level (preferred — never drifts). */
 export function modelForEffort(level: EffortLevel): string {
-  return ALIAS[EFFORT_MODEL[level]];
+  return EFFORT_MODEL[level];
 }
 
-/** Current pinned ID for an effort level (when an exact ID is required). */
+/**
+ * The thinking lane: the one alias every launcher that dispatches a plan, a ruling, a critique or an /a pass names
+ * (PREFERENCES § Routing says what earns it). Fable while the Fable budget is open or behind pace, the top-effort
+ * Opus otherwise. It derives from EFFORT_MODEL (`max` when open, `high` when not), so a lineup change that moves
+ * Fable moves this too. Pure over the status; `thinkingModel()` is the live read.
+ */
+export function thinkingFor(budgetOpen: boolean): ClaudeTier {
+  return budgetOpen ? EFFORT_MODEL.max : EFFORT_MODEL.high;
+}
+
+/**
+ * The thinking alias right now. FableBudget reads two or three small local files (the usage poll the accounts poller
+ * already writes, the registry, the switch settings): no network on this path, and an unreadable or stale poll is
+ * `unknown`, which is not open, so the answer is the Opus side. Workflow scripts cannot import this file, so their
+ * caller runs `bun LIFEOS/TOOLS/models.ts thinking` and passes the printed alias in as `args.thinking`.
+ */
+export function thinkingModel(env: NodeJS.ProcessEnv = process.env, now: number = Date.now()): ClaudeTier {
+  // Loaded on first call, not at import: this file is a leaf that ModelEstate copies elsewhere and imports on its own.
+  const { fableOpen, readFableBudget } = require("../ROUTER/FableBudget") as typeof import("../ROUTER/FableBudget");
+  // A router mode that holds Fable (Router ISA F40, R392) answers the Opus side whatever the budget reads.
+  const { fableHold } = require("../ROUTER/Mode") as typeof import("../ROUTER/Mode");
+  if (fableHold(env)) return thinkingFor(false);
+  return thinkingFor(fableOpen(readFableBudget(env, now).status));
+}
+
+/** Pinned ID for an effort level (only where an exact ID is required). */
 export function pinnedModelForEffort(level: EffortLevel): string {
   return CURRENT[EFFORT_MODEL[level]];
 }
 
 /**
- * Current Claude model IDs. THIS IS THE SINGLE EDIT POINT on a model release.
- * Verify the exact string against the models overview / migration guide before
- * bumping. `bun UpdateModels.ts --apply <tier> <id>` rewrites these safely.
+ * Current Claude model IDs. THE SINGLE EDIT POINT on a model release. Verify the exact string
+ * against the models overview before bumping; `bun UpdateModels.ts --apply <tier> <id>`
+ * rewrites these safely.
  */
 export const CURRENT: Record<ClaudeTier, string> = {
-  fable: "claude-fable-5",
-  opus: "claude-opus-4-8",
-  sonnet: "claude-sonnet-5",
-  haiku: "claude-haiku-4-5-20251001",
+  fable: "claude-fable-5-2",
+  opus: "claude-opus-5-5",
+  sonnet: "claude-sonnet-5-5",
+  haiku: "claude-haiku-5-5",
 };
 
 /**
- * Tier aliases. The `claude` CLI and spawnClaude resolve these to the latest
- * model in the tier automatically. Prefer these in consumers that accept a
- * string and don't need a pinned ID — they never drift.
+ * Claude releases a bench pins by id instead of following its tier, so a benchmark's lanes and judge seats stay on the
+ * model its scores were graded with when the tier moves. Gauntlet stayed on 5.1 when the fable tier moved to 5.2: the
+ * `fable` lane and Fable judge seat pin `fable51`, the new `fable52` lane pins 5.2.
  */
-export const ALIAS: Record<ClaudeTier, string> = {
-  fable: "fable",
-  opus: "opus",
-  sonnet: "sonnet",
-  haiku: "haiku",
-};
+export const CLAUDE_RELEASES = { fable51: "claude-fable-5-1", fable52: "claude-fable-5-2" } as const;
 
 /**
- * Cross-vendor pins — inventory only. These track their own vendors' cadence
- * and are NEVER auto-bumped to a Claude model. Recorded so the updater's drift
- * scan can distinguish intentional non-Claude pins from stale Claude pins.
+ * OpenAI releases a bench pins by id, for the same reason: CROSS_VENDOR.sol and CROSS_VENDOR.astra follow the newest
+ * release (the daily sync moves them), so a bench lane reading the tier would change model under its saved rows. The
+ * Gauntlet's `sol` and `astra` lanes pin `sol61` and `astra6`; the `sol62` and `astra62` lanes pin the 2026-11-17 releases.
  */
-export const CROSS_VENDOR: Record<string, string> = {
-  forge: "gpt-5.6-sol",  // OpenAI (Tier-2 egress); covers build + audit modes
-  codexResearcher: "gpt-5.6-sol",  // OpenAI (Tier-2 egress)
-  grokResearcher: "grok-4.5",  // xAI (Tier-2 egress); engine behind Grok.ts — keep in sync with its --model default
-  gene: "z-ai/glm-5.2",  // OpenRouter broker (Tier-2, most opaque); GLM 5.2 via OpenRouter.ts; default-pinned US+ZDR (Fireworks) => INTERNAL ceiling, unpinned => PUBLIC
-};
+export const OPENAI_RELEASES = { sol61: "gpt-6.1-sol", sol62: "gpt-6.2-sol", astra6: "gpt-6-astra", astra62: "gpt-6.2-astra", astra63: "gpt-6.3-astra" } as const;
 
 /**
- * ============================================================================
- * DATA CLASSIFICATION × INFERENCE-SOURCE ROUTING (LifeOS doctrine 2026-06-18)
- * ============================================================================
- * Machine-readable form of LIFEOS/DOCUMENTATION/Security/DataClassification.md.
- * hooks/lib/egress-class-core.ts (consumed by hooks/EgressClassGuard.hook.ts)
- * reads these — a policy change is a table edit, never code. Fail-closed.
- *
- * The ceiling is per-ROUTE (source + model + residency). Three rules, most-
- * restrictive wins:
- *   1. RESTRICTED-capable vendors: Anthropic (NATIVE) + OpenAI (FORGE) ONLY.
- *   2. Chinese-origin MODEL (GLM/Z.ai, Kimi/Moonshot, MiniMax, Qwen, DeepSeek)
- *      => INTERNAL ceiling; opaque broker w/o residency guarantee => PUBLIC.
- *   3. US/allied model, US inference, US company, no CN/RU egress => CONFIDENTIAL.
- *   Else => PUBLIC. LOCAL (on-device) => everything.
+ * The carrier as settings.json states it — a tier alias ("fable", "opus[1m]") or a pinned
+ * id — resolved to the Claude id it runs today. An alias resolves through CURRENT, so the
+ * answer moves when ModelSync bumps a tier; that movement is exactly what the BLE
+ * carrier-change trigger watches. Null when the string is neither.
  */
-export type DataClass = "RESTRICTED" | "CONFIDENTIAL" | "INTERNAL" | "PUBLIC";
-export type InferenceSource = "LOCAL" | "NATIVE" | "FORGE" | "GENE";
-
-/** Egress trust tier per source (0 = on-device / highest trust). */
-export const SOURCE_TIER: Record<InferenceSource, number> = {
-  LOCAL: 0, NATIVE: 1, FORGE: 2, GENE: 2,
-};
-
-/** Vendors cleared for RESTRICTED ({{PRINCIPAL_NAME}}'s directive: Anthropic + OpenAI only). */
-export const RESTRICTED_CAPABLE_VENDORS = ["anthropic", "openai"] as const;
-
-/** Chinese-origin model families — capped at INTERNAL by rule 2. */
-export const CHINESE_MODEL_PATTERNS: RegExp[] = [/glm/i, /z-?ai/i, /kimi/i, /moonshot/i, /minimax/i, /qwen/i, /deepseek/i];
-export function isChineseModel(model: string): boolean {
-  return CHINESE_MODEL_PATTERNS.some((re) => re.test(model));
+export function resolveCarrierId(setting: string | null | undefined): string | null {
+  if (!setting) return null;
+  const s = setting.trim().replace(/\[1m\]$/i, "");
+  if ((TIER_NAMES as readonly string[]).includes(s)) return CURRENT[s as ClaudeTier];
+  return parseClaudeId(s) ? s : null;
 }
 
-/** Sensitivity ordinal — lower = more sensitive. */
-export const CLASS_RANK: Record<DataClass, number> = { RESTRICTED: 0, CONFIDENTIAL: 1, INTERNAL: 2, PUBLIC: 3 };
-
-export interface InferenceRoute {
-  source: InferenceSource;
-  vendor: string;                 // 'anthropic' | 'openai' | 'cerebras' | 'openrouter' | 'local'
-  model: string;
-  inferenceCountry?: string;      // best-known inference location, e.g. 'US'
-  companyCountry?: string;        // vendor HQ country
-  residencyGuaranteed?: boolean;  // true ONLY if pinned to a US provider with no China/Russia egress path
-}
-
-/** The maximum (most-sensitive) data class a route may process. */
-export function maxClassForRoute(r: InferenceRoute): DataClass {
-  if (r.source === "LOCAL") return "RESTRICTED";
-  if ((RESTRICTED_CAPABLE_VENDORS as readonly string[]).includes(r.vendor)) return "RESTRICTED";
-  if (isChineseModel(r.model)) return r.residencyGuaranteed ? "INTERNAL" : "PUBLIC";
-  if (r.inferenceCountry === "US" && r.companyCountry === "US" && r.residencyGuaranteed) return "CONFIDENTIAL";
-  return "PUBLIC";
-}
-
-/** True if a route may process `dataClass` (data at or below the route's ceiling). */
-export function isRouteAllowed(r: InferenceRoute, dataClass: DataClass): boolean {
-  return CLASS_RANK[dataClass] >= CLASS_RANK[maxClassForRoute(r)];
-}
-
-/** Canonical routes for the wired sources. GENE needs a US pin for INTERNAL. */
-export const ROUTES: Record<string, InferenceRoute> = {
-  NATIVE:           { source: "NATIVE",   vendor: "anthropic",  model: "claude",        inferenceCountry: "US", companyCountry: "US", residencyGuaranteed: true },
-  FORGE:            { source: "FORGE",    vendor: "openai",     model: "gpt-5.6-sol",   inferenceCountry: "US", companyCountry: "US", residencyGuaranteed: true },
-  GENE_PINNED_US:   { source: "GENE",     vendor: "openrouter", model: "z-ai/glm-5.2",  inferenceCountry: "US", companyCountry: "US", residencyGuaranteed: true },  // pinned US+ZDR (default: Fireworks; allowlist in egress-class-core US_ZDR_PROVIDERS); Chinese => INTERNAL
-  GENE_UNPINNED:    { source: "GENE",     vendor: "openrouter", model: "z-ai/glm-5.2",  residencyGuaranteed: false },                                                // broker, no guarantee => PUBLIC
-};
-
-/** Current pinned ID for a Claude tier. */
+/** Pinned ID for a Claude tier. */
 export function currentModel(tier: ClaudeTier): string {
   return CURRENT[tier];
 }
 
-/** Auto-tracking alias for a Claude tier. */
-export function alias(tier: ClaudeTier): string {
-  return ALIAS[tier];
-}
+/**
+ * Pay-per-token Anthropic Messages API lanes for unattended work: Inference.ts and AgentJob.ts
+ * vendor `anthropic-api` (ISA 20261007-haiku-replaces-luna-terra, HAI-5). Tiers, never ids: the
+ * model resolves through CURRENT, so a ModelSync bump moves the lane. Only low and medium are
+ * served; high and max stay on their own lanes and fail loud here. Low is Haiku at low effort;
+ * medium is Sonnet at medium effort.
+ */
+export const ANTHROPIC_API_LANE: Partial<Record<EffortLevel, { tier: ClaudeTier; effort: HarnessEffort }>> = {
+  low: { tier: "haiku", effort: "low" },    // Fast classification and other inexpensive calls.
+  medium: { tier: "sonnet", effort: "medium" },
+};
 
-/** Every current Claude ID, for drift scanning. */
-export function allCurrentClaudeIds(): string[] {
-  return Object.values(CURRENT);
+/** Model id + effort for an `anthropic-api` level. Throws for a level this vendor does not serve. */
+export function anthropicApiLane(level: EffortLevel): { model: string; effort: HarnessEffort } {
+  const lane = ANTHROPIC_API_LANE[level];
+  if (!lane) throw new Error(`anthropic-api serves levels ${Object.keys(ANTHROPIC_API_LANE).join(" | ")} only; '${level}' is not served by this vendor`);
+  return { model: CURRENT[lane.tier], effort: lane.effort };
 }
 
 /**
- * Dated/pinned Claude-ID pattern. Matches claude-{tier}-{major}[-{minor}][-date]
- * (the Claude 5 lineup dropped the minor version, e.g. "claude-sonnet-5") and
- * claude-{tier}-{major}-{minor}[-date] (older two-part IDs like "claude-opus-4-8").
+ * Cross-vendor pins — these vendors have no alias mechanism, so the literal ID is required
+ * (GeminiSearch puts it in a REST path). Tracked on their own vendors' cadence and NEVER
+ * auto-bumped to a Claude model; recorded here so the drift scan can tell an intentional
+ * non-Claude pin from a stale Claude one.
+ */
+/** Reasoning effort per OpenAI API lane, sent as `reasoning.effort`. A lane not listed runs at the model default. The medium lane
+ * shares the low lane's model, so its higher effort is what keeps it a step up. */
+export const OPENAI_LANE_EFFORT: Partial<Record<EffortLevel, "low" | "medium" | "high">> = { medium: "high" };
+
+export const CROSS_VENDOR: Record<string, string> = {
+  pentestLow: "gpt-6.3-astra",           // OpenAI — Pentest delegation lane; Astra since 2026-12-13 (Router R521: only Astra from OpenAI)
+  codexResearcher: "gpt-6.3-astra",    // OpenAI (Tier-2 egress); Astra since 2026-12-13 (Router F48)
+  codexResearcherFast: "gpt-6.3-astra", // OpenAI (Tier-2 egress); breadth-first sweep rung
+  rpgSummary: "gpt-6.3-astra",        // OpenAI (Tier-2 egress) — session, campaign, and character roll-ups
+  rpgLabel: "gpt-6.3-astra",          // OpenAI (Tier-2 egress) — transcript diarization and beat extraction
+  geminiResearcher: "gemini-4-hydrogen", // Google — grounded research (GeminiSearch.ts and GeminiResearcher)
+  gemini: "gemini-3.8-flash",          // Google — independent pin for calibrated vision, privacy, and audio judges
+  geminiImage: "gemini-nano-banana-3", // Google — default image lane. ImageModels.ts defines supported inputs.
+  geminiImagePro: "gemini-3-pro-image", // Google — premium lane for reference-driven images, Headshot, and StoryFilm
+  get local() {                       // Fleet model alias configured by the operator.
+    try {
+      const { loadRoster } = require("../FLEET/lib/roster") as typeof import("../FLEET/lib/roster");
+      return loadRoster().aliases?.default?.trim() || "qwen:unconfigured";
+    } catch { return "qwen:unconfigured"; }
+  },
+  grok: "grok-4.7", // xAI (Tier-2 egress; PUBLIC ceiling, INTERNAL only while XaiZdr.ts verifies zero retention)
+  // Unattended API lanes resolve here for AgentJob.ts and Inference.ts.
+  openaiLow: "gpt-6.3-astra",         // Scheduled jobs and classification-shaped helpers; Astra since 2026-12-13 (Router R521), Luna before; no effort is sent, so it runs at the model default (OPENAI_LANE_EFFORT)
+  openaiMedium: "gpt-6.3-astra",      // Medium lane: Astra since 2026-12-13 (Router R521), Luna before; runs at high effort (OPENAI_LANE_EFFORT)
+  openaiHigh: "gpt-6.3-astra",        // Text-only API lane. The Astra agent can use tools through codex.
+  openaiMax: "gpt-6.3-astra",         // Max API lane
+  openaiJudge: "gpt-6.3-astra",        // OpenAI — the cross-vendor judge seats (ArtDirection critique, Assay vision and level judges)
+  // Agent lanes. Key = the
+  // agent's subagent_type with a lower-cased first letter — AgentInvocation resolves the DISPATCH model from it
+  // and ModelMix attributes the tokens. CodexProgress.ts `--lane <key>` resolves the model the same way.
+  astra: "gpt-6.3-astra",             // OpenAI — the one OpenAI work lane since 2026-12-13 (Router F48): thinking, audit and build agent via codex
+  carbon: "gemini-4-carbon",         // Google — Gauntlet Carbon lane
+  neon: "gemini-4-neon",              // Google — Neon research agent and Gauntlet lane
+  sol: "gpt-6.2-sol",                // OpenAI — Sol via codex; out of routing since 2026-12-13 (Router F48), run only when named or pinned by a bench
+  luna: "gpt-6-luna",                // OpenAI — Luna bench lane via codex
+  terra: "gpt-6.1-terra",            // OpenAI — Terra bench lane via codex
+  // Media, voice and search lanes. Skill Tools read their model ids from here, never hardcode them. Vendors with no public model roster
+  // (ElevenLabs, Perplexity, Replicate, Suno) are checked by the Upgrade Models intent instead of the roster probe.
+  openaiTranscribe: "whisper-1",       // OpenAI — speech-to-text (ExtractTranscript, SplitAndTranscribe)
+  localTranscribeVoice: "mlx-community/whisper-large-v3-turbo", // Local Whisper for voice notes
+  openaiTranscribeVoice: "gpt-transcribe", // OpenAI transcription for voice notes
+  fluxImage: "black-forest-labs/flux-3-image", // Replicate — Flux image generation
+  // ElevenTTS.ts uses ElevenLabs v4. It supports square-bracket audio tags and ignores voice_settings.speed.
+  elevenVoice: "eleven_v4",           // Narration, article audio, and voice notes
+  elevenFast: "eleven_v4_turbo",      // Low-latency voice for Pulse and calls
+  geminiTts: "gemini-3.8-flash-tts",  // Gemini TTS for a cloned voice (the voice-clone lane, where an install has one)
+  geminiTtsLite: "gemini-3.8-flash-lite-tts", // Cheaper Gemini TTS; a clone made on geminiTts may be refused here
+  elevenScribe: "scribe_v2",          // ElevenLabs speech-to-text, the cloned-voice render check
+  perplexity: "sonar",                 // Perplexity — fast grounded search (PerplexitySearch default)
+  perplexityPro: "sonar-pro",          // Perplexity — deeper synthesis
+  perplexityReasoning: "sonar-reasoning", // Perplexity — reasoning + citations
+  suno: "chirp-v3-5",                  // Suno — music generation default (music-generation skill)
+  clef: "@cf/cloudflare/clef",        // Cloudflare Workers AI — selectable per caller through judge_model
+  clefFlash: "@cf/cloudflare/clef-flash", // Cloudflare Workers AI — fast Clef variant
+  clefOmni: "@cf/cloudflare/clef-omni",   // Cloudflare Workers AI — text, image, audio, and video
+  // Assay selects the judgment engine per check. Engine.ts rejects secret values before sending requests.
+  assayEngine: "@cf/cloudflare/clef-omni",
+  // Typed field extraction through Assay.extract(). Client: LIFEOS/ASSAY/Extract.ts.
+  assayExtract: "@cf/cloudflare/clairic",
+};
+
+/**
+ * Each trusted vendor's strongest model, by registry key: the model to reach for when the work needs that
+ * vendor's best (Assay's judge-strength rule seats these as default comparison judges). Anthropic is the
+ * max effort tier, OpenAI the max lane, Google Neon: it beat Argon on all 46 shared Gauntlet Science worlds (2026-12-09)
+ * and runs on the Antigravity plan, so Google judge and review seats never default to the paid key (Router R457).
+ * Gemini 4 Argon was retired on 2026-12-12.
+ */
+export const STRONGEST: Record<'anthropic' | 'openai' | 'google', string> = { anthropic: EFFORT_MODEL.max, openai: 'openaiMax', google: 'neon' };
+
+/** Retired Argon model ids passed to tools that accept an explicit Google model. */
+export const isRetiredArgonModel = (model: string): boolean =>
+  /^(?:models\/)?(?:argon|gemini-4-argon(?:-[a-z0-9.-]+)?|gemini-pro-orchestrator-argon)$/i.test(model.trim());
+
+/** Inference's Google models on the Antigravity plan. */
+export const GOOGLE_LANE_LEVEL: Record<EffortLevel, string> = {
+  low: CROSS_VENDOR.geminiResearcher,
+  medium: CROSS_VENDOR.geminiResearcher,
+  high: CROSS_VENDOR.carbon,
+  max: CROSS_VENDOR.carbon,
+};
+
+/**
+ * Spoken intelligence levels → the agent that carries them today (agents are
+ * called by the model they run — Astra, Fable, Sol, Haiku — so "max intelligence" is not an
+ * agent's name; it is a level said in conversation, resolved HERE to whichever agent runs the
+ * strongest model right now). On a lineup change move the value; never rename an agent to match.
+ */
+export const INTELLIGENCE_AGENT: Record<string, string> = {
+  // Fable plans, architects and gives the hardest rulings in think legs (2026-11-09, Router ISA F21, F22) while LIFEOS/ROUTER/FableBudget.ts reads open; Opus carries the session and builds, and takes the thinking at xhigh when the budget is not open.
+  "max intelligence": "Fable",   // the top model; read-only, so it evaluates rather than builds
+  "second opinion": "Astra",     // the cross-vendor eye, in audit mode; Sol from 2026-10-12 to 2026-12-13 (Router F48), Fable until 2026-10-03
+  "deep thinking": "Fable",      // a think leg authors the plan (F22); Opus at xhigh when the budget is not open
+  "max creativity": "Opus",
+  "max intelligence creative": "Opus",
+  "exhaustive coverage": "Astra", // audit mode: find every last detail in something giant (Sol from 2026-10-12 to 2026-12-13)
+  "needle in a haystack": "Astra",
+};
+
+/**
+ * The work ladder: which agents carry a dispatched piece of work at each rung. A rung lists every
+ * agent that may carry it, default first; which one is picked follows PREFERENCES § Routing, applied by the
+ * session model — Fable carries judgment at max while its budget has room (Opus otherwise), Opus at high, Sonnet carries
+ * execution at high once the approach is set (2026-09-28), Astra shares Sonnet's rank for execution at high and in audit mode
+ * carries exhaustive coverage. Astra is the one OpenAI agent on the ladder since 2026-12-13 (Router F48); Sol held these seats from 2026-10-12.
+ *
+ * Model-selection policy lives in LIFEOS/USER/CONFIG/PREFERENCES.md § Model selection.
+ *
+ * The low rung is Haiku (2026-10-07): Haiku at effort high, dispatched natively in-process on the subscription (no agent file since 2026-11-20), for
+ * near-mechanical work. Medium is Sonnet at medium effort and Astra. Policy lives in PREFERENCES § Routing;
+ * `Router.ts status` holds this table to it.
+ */
+// The max rung is also the max-intelligence panel: the maintainer-side efficacy audit seats every agent listed here (`models.ts ladder max`), so a lineup change moves the panel with it.
+export const WORK_LADDER: Record<EffortLevel, readonly string[]> = {
+  max: ["Fable", "Opus", "Astra"], // 2026-11-13 (Router F27): Fable takes max work while its budget has room, Opus when it does not; Astra in audit mode for exhaustive coverage (F48)
+  high: ["Opus", "Sonnet", "Astra"], // 2026-09-28: Sonnet 5.5 takes execution work off Opus
+  medium: ["Sonnet", "Astra"],     // 2026-10-07: Sonnet at medium effort (the Agent tool's effort parameter, 2026-10-15), or Astra
+  low: ["Haiku"],                  // 2026-10-07: Haiku, effort high (native dispatch since 2026-11-20, Router R319)
+};
+
+/**
+ * The six generated effort-variant agent files (OpusMedium, OpusXHigh, SonnetMedium, SonnetXHigh, FableHigh,
+ * HaikuMedium) were retired 2026-10-15: Claude Code 2.1.292 gave the Agent tool an `effort` parameter that
+ * overrides the agent file's frontmatter effort and survives resume, so a route is now the base agent plus
+ * an effort. The names survive only in history (transcripts, dispatch logs, pick rows). Anything that matches
+ * an incoming agent name calls `baseAgentOf`, so an old variant reads as its base.
+ */
+export const LEGACY_AGENT_VARIANTS: Readonly<Record<string, { base: string; effort: "medium" | "high" | "xhigh" }>> = {
+  OpusMedium: { base: "Opus", effort: "medium" },
+  OpusXHigh: { base: "Opus", effort: "xhigh" },
+  SonnetMedium: { base: "Sonnet", effort: "medium" },
+  SonnetXHigh: { base: "Sonnet", effort: "xhigh" },
+  FableHigh: { base: "Fable", effort: "high" },
+  HaikuMedium: { base: "Haiku", effort: "medium" },
+};
+
+/** An agent type with a retired variant name mapped to its base agent; every other name comes back unchanged. */
+export function baseAgentOf(type: string): string {
+  return Object.hasOwn(LEGACY_AGENT_VARIANTS, type) ? LEGACY_AGENT_VARIANTS[type].base : type;
+}
+
+/** Resolve a spoken level ("Max Intelligence", "max-intelligence") to its agent, or null. */
+export function agentForIntelligence(phrase: string): string | null {
+  const key = phrase.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ");
+  return INTELLIGENCE_AGENT[key] ?? null;
+}
+
+/**
+ * Dated/pinned Claude-ID pattern — matches claude-{tier}-{major}[-{minor}][-date], covering
+ * both the Claude 5 lineup ("claude-sonnet-5-5") and older two-part IDs ("claude-opus-4-8").
  * Used by the drift scanner to find pinned IDs that may be stale.
  */
 export const CLAUDE_ID_PATTERN = /claude-(opus|sonnet|haiku|fable)-\d+(?:-\d+)?(?:-\d{8})?/g;
 
-/** True if `id` is a known-current Claude ID. */
-export function isCurrent(id: string): boolean {
-  return allCurrentClaudeIds().includes(id);
+if (import.meta.main) {
+  if (process.argv[2] === "thinking") console.log(thinkingModel());
+  else if (process.argv[2] === "ladder" && Object.hasOwn(WORK_LADDER, process.argv[3] ?? "max")) console.log(JSON.stringify(WORK_LADDER[(process.argv[3] ?? "max") as EffortLevel]));
+  else { console.error("usage: bun LIFEOS/TOOLS/models.ts thinking        # prints the thinking-lane alias: fable while the Fable budget has room, else opus\n       bun LIFEOS/TOOLS/models.ts ladder [level]  # prints a WORK_LADDER rung as JSON (default max: the max-intelligence panel)"); process.exit(2); }
 }

@@ -1,4 +1,7 @@
 #!/usr/bin/env bun
+/**
+ * @version 1.0.3.10
+ */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -7,7 +10,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * MigrateContextFreshness — adds pai-freshness-v1 frontmatter to constitutional
+ * MigrateContextFreshness — adds lifeos-freshness-v1 frontmatter to constitutional
  * context files without altering substantive body content.
  *
  * Usage:
@@ -16,14 +19,17 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync } from "fs";
 import { basename, dirname, join, relative } from "path";
+import { homedir } from "node:os";
 import {
   CONTEXT_FRESHNESS_REGISTRY,
   MARKER_RE,
   readFileFrontmatter,
   type ContextFile,
 } from "./TelosFreshness";
+import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { readTextLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -32,11 +38,10 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 
-const HOME = process.env.HOME || "";
-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
+const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+const LIFEOS_DIR = getLifeosDir();
 const CLAUDE_DIR = dirname(LIFEOS_DIR);
-const SEED_ISO = "2026-05-03T23:00:00-07:00";
-const BACKUP_TS = "2026-05-03-23-00-00";
+const migrationTime = new Date().toISOString();
 
 interface MigrationResult {
   file: string;
@@ -90,9 +95,9 @@ function insertFreshnessIntoExistingBlock(content: string): { content: string; a
   }
 
   const injected =
-    `last_updated: ${SEED_ISO}\n` +
+    `last_updated: ${migrationTime}\n` +
     `last_updated_by: migration\n` +
-    `convention: pai-freshness-v1\n`;
+    `convention: lifeos-freshness-v1\n`;
   return {
     content: "---\n" + injected + block + "\n---\n" + content.slice(end + 5),
     action: "upgraded-block",
@@ -102,9 +107,9 @@ function insertFreshnessIntoExistingBlock(content: string): { content: string; a
 function newFrontmatterBlock(entry: ContextFile): string {
   const lines = [
     "---",
-    `last_updated: ${SEED_ISO}`,
+    `last_updated: ${migrationTime}`,
     "last_updated_by: migration",
-    "convention: pai-freshness-v1",
+    "convention: lifeos-freshness-v1",
   ];
 
   if (entry.is_auto_generated && entry.derived_from) {
@@ -136,7 +141,7 @@ function migrateContent(entry: ContextFile, content: string): { content: string;
 function writeBackup(path: string, content: string): string {
   const backupDir = join(dirname(path), "Backups");
   if (!existsSync(backupDir)) mkdirSync(backupDir, { recursive: true });
-  const backupPath = join(backupDir, `${basename(path, ".md")}-${BACKUP_TS}.md`);
+  const backupPath = join(backupDir, `${basename(path, ".md")}-${migrationTime.replace(/[:.]/g, "-")}.md`);
   writeFileSync(backupPath, content);
   return backupPath;
 }
@@ -162,7 +167,7 @@ function migrateFile(entry: ContextFile, dryRun: boolean): MigrationResult {
     };
   }
 
-  const original = readFileSync(entry.path, "utf-8");
+  const original = readTextLf(entry.path);
   const preHash = strippedHash(original);
 
   let next: string;
@@ -244,8 +249,72 @@ function printSummary(results: MigrationResult[]): void {
   }
 }
 
+// ─── State-file mode (--state) ────────────────────────────────────────────
+//
+// CURRENT_STATE/ and IDEAL_STATE/ dimension files already carry last_updated
+// in an older frontmatter dialect. This mode upserts only the lifeos-freshness-v1
+// membership fields (convention + last_updated_by) into the existing block,
+// preserving every existing field. Body content is sha256-verified unchanged.
+
+function stampStateFile(entry: ContextFile, dryRun: boolean): MigrationResult {
+  const file = basename(entry.path);
+  const original = readTextLf(entry.path);
+  const preHash = strippedHash(original);
+
+  const end = original.indexOf("\n---\n", 4);
+  if (!original.startsWith("---\n") || end === -1) {
+    return { file, path: entry.path, action: "failed", sha256Match: false,
+      bytesBefore: Buffer.byteLength(original), bytesAfter: Buffer.byteLength(original),
+      preHash, postHash: preHash, preview: [],
+      error: `${entry.path}: no frontmatter block — state files are expected to have one` };
+  }
+
+  let block = original.slice(4, end);
+  let action = "unchanged";
+  if (!/^convention:/m.test(block)) {
+    block += `\nconvention: lifeos-freshness-v1`;
+    action = "stamped";
+  }
+  if (!/^last_updated_by:/m.test(block)) {
+    block += `\nlast_updated_by: migration`;
+    action = "stamped";
+  }
+
+  const next = "---\n" + block + "\n---\n" + original.slice(end + 5);
+  const postHash = strippedHash(next);
+  const sha256Match = preHash === postHash;
+  if (!sha256Match) {
+    return { file, path: entry.path, action: "failed", sha256Match,
+      bytesBefore: Buffer.byteLength(original), bytesAfter: Buffer.byteLength(next),
+      preHash, postHash, preview: previewLines(next),
+      error: `content hash mismatch for ${entry.path}` };
+  }
+
+  if (!dryRun && next !== original) {
+    writeFileSync(entry.path, next);
+  }
+
+  return { file, path: entry.path, action, sha256Match,
+    bytesBefore: Buffer.byteLength(original), bytesAfter: Buffer.byteLength(next),
+    preHash, postHash, preview: previewLines(next) };
+}
+
 function main(): void {
   const dryRun = process.argv.includes("--dry-run");
+
+  if (process.argv.includes("--state")) {
+    const { stateFreshnessRegistry } = require("./TelosFreshness") as typeof import("./TelosFreshness");
+    const results = stateFreshnessRegistry().map((entry) => stampStateFile(entry, dryRun));
+    printSummary(results);
+    const failed = results.some((result) => result.error || !result.sha256Match);
+    if (failed) {
+      console.error("State migration completed with failures");
+      process.exit(1);
+    }
+    console.log(dryRun ? "\n(dry-run - no files written)" : "\nState files stamped.");
+    return;
+  }
+
   const targets = CONTEXT_FRESHNESS_REGISTRY.filter((entry) => entry.slug !== "telos");
   const results = targets.map((entry) => migrateFile(entry, dryRun));
 

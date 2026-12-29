@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /**
+ * @version 1.0.3.11
  * InstallConveyorRunner.ts — Materialize com.lifeos.conveyor-runner.plist.template and bootstrap it.
  *
  *   bun ~/.claude/LIFEOS/TOOLS/InstallConveyorRunner.ts             # install
@@ -14,13 +15,16 @@
  * the fresh plist.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from "fs";
-import { join } from "path";
+import { accessSync, constants, existsSync, readFileSync, statSync, writeFileSync, mkdirSync, unlinkSync } from "fs";
+import { delimiter, dirname, isAbsolute, join } from "path";
+import * as systemd from "./lib/SystemdUser";
+import { homedir } from "node:os";
+import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { installVerb } from "./lib/InstallVerb";
+import { withRootEnv } from "./lib/PlistRootEnv";
 
-declare const Bun: { spawn: (cmd: string[], opts?: any) => any };
-
-const HOME = process.env.HOME || "";
-const TEMPLATE_PATH = join(HOME, ".claude", "LIFEOS", "TOOLS", "com.lifeos.conveyor-runner.plist.template");
+const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+const TEMPLATE_PATH = lifeosPath("TOOLS", "com.lifeos.conveyor-runner.plist.template");
 const LAUNCH_AGENTS_DIR = join(HOME, "Library", "LaunchAgents");
 const TARGET_PLIST = join(LAUNCH_AGENTS_DIR, "com.lifeos.conveyor-runner.plist");
 const LABEL = "com.lifeos.conveyor-runner";
@@ -49,6 +53,22 @@ async function detectBun(): Promise<string> {
   return path;
 }
 
+function requireTranscription(path: string): void {
+  const claude = getClaudeDir();
+  const transcriber = join(claude, "skills", "AudioEditor", "Tools", "Transcribe.ts");
+  const missing: string[] = [];
+  try {
+    if (!statSync(transcriber).isFile()) missing.push(transcriber);
+    else accessSync(transcriber, constants.R_OK);
+  } catch { missing.push(transcriber); }
+  if (!Bun.which("ffmpeg", { PATH: path })) missing.push("ffmpeg on the scheduled PATH");
+  const fast = process.platform === "darwin" && Boolean(Bun.which("insanely-fast-whisper", { PATH: path }));
+  if (!fast && !Bun.which("whisper", { PATH: path })) {
+    missing.push(process.platform === "darwin" ? "whisper or insanely-fast-whisper on the scheduled PATH" : "whisper on the scheduled PATH");
+  }
+  if (missing.length) throw new Error(`missing transcription prerequisites: ${missing.join(", ")}. See ${join(claude, "skills", "AudioEditor", "Setup.md")}`);
+}
+
 async function install(): Promise<void> {
   if (!existsSync(TEMPLATE_PATH)) {
     console.error(`[InstallConveyorRunner] template missing at ${TEMPLATE_PATH}`);
@@ -59,9 +79,13 @@ async function install(): Promise<void> {
   console.log(`[InstallConveyorRunner] detected bun at ${bunPath}`);
   const template = readFileSync(TEMPLATE_PATH, "utf-8");
   const materialized = template
+    .replace(/\{\{HOME\}\}\/\.claude/g, getClaudeDir()) // the resolved install root before bare {{HOME}} (public issue #2812, @ronaldomt)
     .replace(/\{\{HOME\}\}/g, HOME)
     .replace(/\{\{BUN\}\}/g, bunPath)
     .replace(/\{\{BUN_DIR\}\}/g, bunDir);
+  const scheduledPath = /<key>PATH<\/key>\s*<string>([^<]+)<\/string>/.exec(materialized)?.[1];
+  if (!scheduledPath) throw new Error("the launchd template does not specify the runner's PATH");
+  requireTranscription(scheduledPath);
   if (!existsSync(LAUNCH_AGENTS_DIR)) mkdirSync(LAUNCH_AGENTS_DIR, { recursive: true });
 
   const u = await uid();
@@ -69,7 +93,7 @@ async function install(): Promise<void> {
     await launchctl(["bootout", `gui/${u}`, TARGET_PLIST]);
   }
 
-  writeFileSync(TARGET_PLIST, materialized);
+  writeFileSync(TARGET_PLIST, withRootEnv(materialized)); // the install-root variables (public issue #2812, @ronaldomt)
   console.log(`[InstallConveyorRunner] wrote ${TARGET_PLIST}`);
 
   const r = await launchctl(["bootstrap", `gui/${u}`, TARGET_PLIST]);
@@ -107,8 +131,40 @@ async function status(): Promise<void> {
   console.log(r.out);
 }
 
+/* ── systemd --user backend (Linux only) ────────────────────────────────────
+ * Strictly additive. Every line above is the launchd path and is unchanged;
+ * on darwin nothing in this section executes. KeepAlive + ThrottleInterval 30
+ * becomes Restart=always + RestartSec=30 on a Type=simple unit.
+ * ported from public PR #1698, @elhoim
+ * ------------------------------------------------------------------------- */
+
+async function linuxSpec(): Promise<systemd.UnitSpec & { environment: { PATH: string } }> {
+  const bunPath = await systemd.which("bun");
+  if (!bunPath) throw new Error("bun not found in PATH - install bun first");
+  return {
+    label: LABEL,
+    description: "LifeOS Conveyor stage engine",
+    exec: [bunPath, lifeosPath("TOOLS", "Conveyor", "Runner.ts")],
+    logPath: lifeosPath("MEMORY", "STATE", "com.lifeos.conveyor-runner.log"),
+    workingDirectory: getClaudeDir(),
+    // Give the service the same absolute executable directories the installer checks.
+    environment: { PATH: [...new Set([dirname(bunPath), ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute)])].join(delimiter) },
+    schedule: { kind: "daemon", restartSec: 30 },
+  };
+}
+
+async function linuxMain(arg: string | undefined): Promise<void> {
+  const spec = await linuxSpec();
+  const log = (m: string) => console.log(`[InstallConveyorRunner] ${m}`);
+  if (arg === "--uninstall") { await systemd.uninstall(spec, log); return; }
+  if (arg === "--status") { if (!(await systemd.status(spec, log))) process.exit(1); return; }
+  requireTranscription(spec.environment.PATH);
+  if (!(await systemd.install(spec, log))) process.exit(1);
+}
+
 async function main(): Promise<void> {
-  const arg = process.argv[2];
+  const arg = installVerb(process.argv, "InstallConveyorRunner");
+  if (systemd.isLinux()) return linuxMain(arg);
   if (arg === "--uninstall") return uninstall();
   if (arg === "--status") return status();
   return install();

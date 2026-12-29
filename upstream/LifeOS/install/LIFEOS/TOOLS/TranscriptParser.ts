@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 /**
+ * @version 1.0.6.9
  * TranscriptParser.ts - Claude transcript parsing utilities
  *
  * Shared library for extracting content from Claude Code transcript files.
@@ -17,9 +18,26 @@
  */
 
 import { readFileSync } from 'fs';
-import { getIdentity } from '../../../.claude/hooks/lib/identity';
+import { openingLine } from '../../hooks/lib/transcript-evidence';
+import { getIdentity } from '../../hooks/lib/identity';
 
 const DA_IDENTITY = getIdentity();
+
+// Voice-line (🗣️) extraction patterns, in trust order (issue #1829 + the
+// 2026-08-14 landed-set security review). The NAME-ANCHORED pattern is tried
+// first — quoted third-party content can carry a 🗣️ marker, and what matches
+// here gets SPOKEN, so the configured identity stays the primary anchor. The
+// generic pattern (any ≤32-char name, colon REQUIRED) is a fallback for the
+// misconfigured-name case only, and never fires when the anchored form matched.
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function voiceLinePatterns(): RegExp[] {
+  const pats: RegExp[] = [];
+  if (DA_IDENTITY.name) {
+    pats.push(new RegExp(`🗣️\\s*\\*{0,2}${escapeRe(DA_IDENTITY.name)}:\\*{0,2}\\s*(.+?)(?:\\n|$)`, 'gi'));
+  }
+  pats.push(new RegExp(`🗣️\\s*\\*{0,2}[^:\\n]{1,32}:\\*{0,2}\\s*(.+?)(?:\\n|$)`, 'gi'));
+  return pats;
+}
 
 // ============================================================================
 // Types
@@ -107,7 +125,7 @@ export function parseLastAssistantMessage(transcriptContent: string): string {
 
 /**
  * Collect assistant text from the CURRENT response turn only.
- * A "turn" is everything after the last human message in the transcript.
+ * A "turn" is the current run: everything after the row that opened it (see openingLine).
  * This prevents voice/completion extraction from picking up stale lines
  * from previous turns when the Stop hook fires.
  *
@@ -121,29 +139,10 @@ export function collectCurrentResponseText(transcriptContent: string): string {
   // Claude Code transcript uses type='user' for both actual user prompts AND
   // tool_result entries (which are mid-response). Real user prompts have at
   // least one {type:'text'} content block. Tool results only have {type:'tool_result'}.
-  let lastHumanIndex = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim()) {
-      try {
-        const entry = JSON.parse(lines[i]) as any;
-        if (entry.type === 'human' || entry.type === 'user') {
-          const content = entry.message?.content;
-          // String content = real user message
-          if (typeof content === 'string') {
-            lastHumanIndex = i;
-          } else if (Array.isArray(content)) {
-            // Check for text blocks — indicates a real user prompt
-            const hasText = content.some((b: any) => b?.type === 'text' && b?.text?.trim());
-            if (hasText) {
-              lastHumanIndex = i;
-            }
-          }
-        }
-      } catch {
-        // Skip invalid JSON lines
-      }
-    }
-  }
+  // Scope (Upgrades c62f69): the run this Stop ends, found by the shared turn reader (the harness's turnPosition
+  // mark; a row-shape guess only for a transcript with no mark at all). Reminders, hook feedback and other harness
+  // rows are user-role too, and used to start the "turn" late.
+  const lastHumanIndex = openingLine(lines, 'run');
 
   // Collect only assistant text AFTER the last human message
   const textParts: string[] = [];
@@ -194,7 +193,7 @@ export function extractVoiceCompletion(text: string): string {
 
   // Use global flag and find LAST match (voice line is at end of response)
   const completedPatterns = [
-    new RegExp(`🗣️\\s*\\*{0,2}${DA_IDENTITY.name}:?\\*{0,2}\\s*(.+?)(?:\\n|$)`, 'gi'),
+    ...voiceLinePatterns(),
     /🎯\s*\*{0,2}COMPLETED:?\*{0,2}\s*(.+?)(?:\n|$)/gi,
   ];
 
@@ -226,7 +225,7 @@ export function extractCompletionPlain(text: string): string {
 
   // Use global flag and find LAST match (voice line is at end of response)
   const completedPatterns = [
-    new RegExp(`🗣️\\s*\\*{0,2}${DA_IDENTITY.name}:?\\*{0,2}\\s*(.+?)(?:\\n|$)`, 'gi'),
+    ...voiceLinePatterns(),
     /🎯\s*\*{0,2}COMPLETED:?\*{0,2}\s*(.+?)(?:\n|$)/gi,
   ];
 
@@ -275,7 +274,7 @@ export function extractStructuredSections(text: string): StructuredResponse {
     results: /✅\s*RESULTS:\s*(.+?)(?:\n|$)/i,
     status: /📊\s*STATUS:\s*(.+?)(?:\n|$)/i,
     next: /➡️\s*NEXT:\s*(.+?)(?:\n|$)/i,
-    completed: new RegExp(`(?:🗣️\\s*${DA_IDENTITY.name}:|🎯\\s*COMPLETED:)\\s*(.+?)(?:\\n|$)`, 'i'),
+    completed: new RegExp(`(?:🗣️\\s*[^:\\n]{1,32}:|🎯\\s*COMPLETED:)\\s*(.+?)(?:\\n|$)`, 'i'),
   };
 
   for (const [key, pattern] of Object.entries(patterns)) {

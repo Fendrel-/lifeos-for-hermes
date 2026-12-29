@@ -1,4 +1,7 @@
 #!/usr/bin/env bun
+/**
+ * @version 1.0.2.16
+ */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
 for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -7,18 +10,17 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * MemoryGraph — a first-class graph layer over the WHOLE LifeOS memory system.
+ * MemoryGraph — graph of the LifeOS knowledge archive and curated memory.
  *
- * Supersedes KnowledgeGraph.ts (KNOWLEDGE-only, console-text, no clustering).
- * Ingests every memory silo as nodes, builds DECLARED edges (related / wikilink /
- * tag), runs graphology pattern algorithms (Louvain communities, PageRank, degree,
+ * Ingests all canonical KNOWLEDGE domains, WORK ISAs and PRDs, WISDOM frames
+ * and principles, and LEARNING synthesis. Builds declared edges (related /
+ * wikilink / tag) and runs graphology algorithms (Louvain communities, PageRank, degree,
  * optional betweenness), and emits two artifacts under MEMORY/GRAPH/:
  *   - graph.json    full nodes + edges + community + centrality (viz + tools read this)
  *   - PATTERNS.md   human-readable: communities, god-nodes, bridges, orphans, contradictions
  *
- * DECLARED EDGES ONLY in this slice — no inferred/semantic edges. Per the advisor:
- * edge quality is load-bearing for 100% of patterns, and auto-inference is ~30% wrong,
- * so the trustworthy baseline ships first. Inference is a later, validated layer.
+ * This graph uses declared edges. They give pattern analysis a baseline with explicit provenance.
+ * Validate inferred edges separately before including them.
  *
  * Privacy: 100% local. Zero network calls.
  *
@@ -34,6 +36,9 @@ import louvain from "graphology-communities-louvain";
 import pagerank from "graphology-metrics/centrality/pagerank";
 import * as fs from "fs";
 import * as path from "path";
+import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { bumpMemoryGeneration } from "./MemoryRetriever";
+import { ALL_DIRS } from "./KnowledgeSchema";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -42,14 +47,12 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 
-const HOME = process.env.HOME!;
-const LIFEOS_DIR = process.env.LIFEOS_DIR || path.join(HOME, ".claude", "LIFEOS");
+const LIFEOS_DIR = getLifeosDir();
 const MEMORY = path.join(LIFEOS_DIR, "MEMORY");
 const KNOWLEDGE_DIR = path.join(MEMORY, "KNOWLEDGE");
 const WORK_DIR = path.join(MEMORY, "WORK");
 const OUT_DIR = path.join(MEMORY, "GRAPH");
 
-const KNOWLEDGE_DOMAINS = ["People", "Companies", "Ideas", "Research"];
 const SKIP_FILES = new Set(["_index.md", "_schema.md", "_log.md", "README.md"]);
 const SKIP_DIRS = new Set(["_archive", "_embeddings", "_harvest-queue", "_drafts"]);
 const TAG_GROUP_CAP = 50;
@@ -62,7 +65,7 @@ const BETWEENNESS_MAX_NODES = 2500; // guard: betweenness is O(VE), skip on huge
 interface MemNode {
   id: string;
   silo: string; // knowledge | work
-  type: string; // idea | person | company | research | isa
+  type: string; // canonical knowledge type, ISA, wisdom, or lesson
   title: string;
   path: string;
   tags: string[];
@@ -157,7 +160,7 @@ function ingest(): Raw[] {
   const raws: Raw[] = [];
 
   // KNOWLEDGE silo
-  for (const domain of KNOWLEDGE_DOMAINS) {
+  for (const domain of ALL_DIRS) {
     const dir = path.join(KNOWLEDGE_DIR, domain);
     if (!fs.existsSync(dir)) continue;
     for (const entry of fs.readdirSync(dir)) {
@@ -195,6 +198,43 @@ function ingest(): Raw[] {
           updated: fm.updated || fm.started || null,
         }, content,
       });
+    }
+  }
+
+  // WISDOM silo (frames + principles) and LEARNING/SYNTHESIS — the curated,
+  // cross-linking tiers of the learning system. Raw per-event lessons stay searchable via the wiki index.
+  // Node ids match the wiki slugs (`SUB--name`) so graph nodes open as notes.
+  const CURATED: Array<{ base: string; subs: string[]; silo: string; type: string }> = [
+    { base: path.join(MEMORY, "WISDOM"), subs: ["FRAMES", "PRINCIPLES"], silo: "wisdom", type: "wisdom" },
+    { base: path.join(MEMORY, "LEARNING"), subs: ["SYNTHESIS"], silo: "synthesis", type: "lesson" },
+  ];
+  for (const { base, subs, silo, type } of CURATED) {
+    for (const sub of subs) {
+      const dir = path.join(base, sub);
+      if (!fs.existsSync(dir)) continue;
+      const walk = (d: string): string[] => {
+        const out: string[] = [];
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+          if (e.name.startsWith(".") || e.name.startsWith("_")) continue;
+          const p = path.join(d, e.name);
+          if (e.isDirectory()) out.push(...walk(p));
+          else if (e.isFile() && e.name.endsWith(".md")) out.push(p);
+        }
+        return out;
+      };
+      for (const fp of walk(dir)) {
+        const rel = path.relative(dir, fp).replace(/\.md$/, "").replace(/[\\/]+/g, "--");
+        const content = fs.readFileSync(fp, "utf-8");
+        const { fm } = readFront(content);
+        raws.push({
+          node: {
+            id: `${sub}--${rel}`, silo, type,
+            title: fm.title || content.match(/^#\s+(.+)$/m)?.[1] || rel,
+            path: fp, tags: parseTags(fm),
+            updated: fm.last_updated || fm.updated || fm.created || null,
+          }, content,
+        });
+      }
     }
   }
 
@@ -371,8 +411,10 @@ function computePatterns(graph: Graph) {
   // Communities (Louvain)
   louvain.assign(graph, { resolution: 1 });
 
-  // PageRank (influence) + degree
-  pagerank.assign(graph, { getEdgeWeight: "weight" });
+  // PageRank (influence) + degree. graphology's power iteration never converges
+  // on an empty graph (it throws "failed to converge"), and a fresh install has
+  // no notes yet — skip it there; every reader below iterates zero nodes (public PR #2111, @pai-scaffolde).
+  if (graph.order > 0) pagerank.assign(graph, { getEdgeWeight: "weight" });
 
   const degree = new Map<string, number>();
   graph.forEachNode((n) => degree.set(n, graph.degree(n)));
@@ -512,6 +554,7 @@ function build(layer: EdgeLayer = "declared"): { order: number; size: number; co
   const { graph, edges } = buildGraph(raws, layer);
   const p = computePatterns(graph);
   emit(graph, edges, p);
+  bumpMemoryGeneration();
   const inferred = edges.filter((e) => e.kind === "inferred").length;
   return { order: graph.order, size: graph.size, communities: p.communities.length, orphans: p.orphans.length, inferred };
 }
@@ -556,7 +599,7 @@ function validate() {
   console.log(`  Inferred edges total:                  ${inferred.length}`);
   console.log(`  Recall (declared pairs inference also finds): ${(recall * 100).toFixed(1)}%  ← trust signal`);
   console.log(`  Precision-proxy (KK-inferred that are declared): ${(precisionProxy * 100).toFixed(1)}%  (floor ${PRECISION_FLOOR * 100}% — low by design; declared is sparse)`);
-  console.log(`  NEW cross-silo edges inference unlocks: ${crossSilo.length}  ← the payoff for the 75% orphans`);
+  console.log(`  NEW cross-silo edges inference unlocks: ${crossSilo.length}`);
   console.log(`  Gate: ${precisionProxy >= PRECISION_FLOOR ? "PASS — inferred edges safe to surface behind the `all` layer" : "HOLD — keep inferred filtered until threshold tuned"}`);
   console.log(`\n  Top cross-silo inferred edges (spot-check these — AI suggests, you ratify):`);
   for (const c of crossSilo.sort((a, b) => b.score - a.score).slice(0, 12)) {

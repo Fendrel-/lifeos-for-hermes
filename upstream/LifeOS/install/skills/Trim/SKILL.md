@@ -1,51 +1,53 @@
 ---
 name: Trim
-version: 1.0.1
-description: "Reduces an always-on LifeOS context file that is over its byte budget via a human-gated pass — deterministic GC of stale entries first, then semantic merges and relocations — never dropping a directive and committing every change reversibly. USE WHEN /trim, trim the context, trim OPERATIONAL_RULES, this file is too big, reduce a doctrine file, context file over budget, file is NN% full, statusline file went red, prune an always-loaded file, shrink CLAUDE.md or DA_IDENTITY. NOT FOR general code refactoring, trimming video/audio (use Video/AudioEditor), or removing AI writing patterns from prose (use _WRITING)."
+evals:
+  manual:
+    reason: "a context reduction must be reviewed for preserving every distinct directive while improving the supplied file"
+    falsifier: "the reviewer finds a distinct directive, safety requirement, or required reference lost in the trimmed result"
+metadata:
+  short-description: "Reduce oversized always-on context through approved merges and relocations while preserving directives. Excludes code refactoring and media trimming."
+version: 1.0.1.6
+description: "Shrinks an always-on LifeOS context file through a human-gated pass: deterministic GC of stale entries, then semantic merges and relocations, never dropping a directive. USE WHEN /trim, trim the context, trim PREFERENCES, this file is too big, reduce a doctrine file, prune an always-loaded file, fold the proposal inbox, shrink CLAUDE.md or DA_IDENTITY. NOT FOR code refactoring, trimming audio or video media (AudioEditor for audio), removing AI patterns from prose."
 ---
 
 # Trim
 
-Reduce an always-on context file back under its byte budget. This is what you DO when the statusline shows a file at `NN% FULL` in red: `/trim <file>` walks the reduction, safest cuts first, never dropping a rule.
+Shrink an always-on context file that has gotten too big. `/trim <file>` walks the reduction, safest cuts first, never dropping a rule.
 
-## Workflow Routing
+## Ideal State
 
-| Trigger | Workflow |
-|---------|----------|
-| `/trim <file>`, "trim OPERATIONAL_RULES", "this file is too big", "file went red", "reduce a doctrine file" | `Workflows/Trim.md` |
+- The trimmed file is measurably smaller by a re-run `wc -c`, and every distinct directive from the original still compels the same behavior.
+- Every removal `LIFEOS/TOOLS/ProposalGC.ts` can make deterministically is made by it rather than by judgment, and every semantic MERGE, TIGHTEN or RELOCATE is one the human picked.
+- The trim lands as its own commit in the repo that actually holds the file.
 
-## Quick Reference
+## Intent Routing
 
-- **Target resolution:** a bare name (`OPERATIONAL_RULES`) resolves against `LIFEOS/TOOLS/context-budgets.json`. No arg → trim whichever file is worst (`bun LIFEOS/TOOLS/BudgetCheck.ts --json` → highest %).
-- **Order is safest-first:** (1) show state, (2) deterministic GC (zero-risk), (3) semantic trims (human-gated), (4) safety gate, (5) re-check budget. Full steps: `Workflows/Trim.md`.
-- **Two tools it orchestrates — never reimplement:** `LIFEOS/TOOLS/BudgetCheck.ts` (bytes/cap/%), `LIFEOS/TOOLS/ProposalGC.ts` (removes superseded/duplicate/absorbed entries).
-- **Three semantic moves:** MERGE overlapping rules, TIGHTEN verbose ones, RELOCATE rarely-used detail to an on-demand reference (leave a stub + pointer).
-- **The invariant:** a trim never drops a distinct directive. If a merge would, keep the original.
+| Intent | Trigger | File |
+|--------|---------|------|
+| **Trim** | `/trim <file>`, "trim PREFERENCES", "this file is too big", "reduce a doctrine file", "fold the proposal inbox" | `Intents/Trim.md` |
+
+## Data & Config
+
+Trim needs no Config.md. Everything it reads and writes is named here, with paths relative to the install root (`CLAUDE_CONFIG_DIR`, default `~/.claude`).
+
+- The always-on set it measures and edits: the system prompt `LIFEOS/CONSTITUTION.md`, every startup file `LIFEOS/TOOLS/StartupContext.ts` lists (the identity files and the Preferences under `LIFEOS/USER/`), and the hook-injected memory files `LIFEOS/USER/PRINCIPAL/PRINCIPAL_MEMORY.md` and `LIFEOS/USER/DIGITAL_ASSISTANT/DA_MEMORY.md`. The set is read from `StartupContext.ts` each run, never hardcoded.
+- The two commit repos: files under `LIFEOS/USER/**` commit to the private USER_DATA repo at `~/.config/LIFEOS/USER` (the target of the `LIFEOS/USER` symlink); every other file commits to the install-root repo `~/.claude` on `main`.
 
 ## Gotchas
 
-- **USER files commit to the USER_DATA repo, not `~/.claude`.** `LIFEOS/USER/**` (OPERATIONAL_RULES, PROJECTS, the identity files) is a symlink into a separate private repo. Commit with `git -C ~/.config/LIFEOS/USER …`. A `~/.claude` commit captures nothing under `LIFEOS/USER/` — a false safety net.
-- **The file can change mid-edit.** The autonomic memory loop appends proposals to these files while you work. If a Write/Edit reports "modified since read", RE-READ before writing — a concurrent correction may have landed (this is how a real deploy-command fix was nearly reverted). Never write from a stale read.
-- **Semantic merges must never drop a directive.** Before applying any merge/tighten, confirm every proper noun, path, tool name, and imperative from the originals survives in the result. If one is missing, the merge is wrong — keep the original. Deterministic GC (superseded/dup/absorbed) is always safe; semantic edits are the risky class.
-- **`bun`/`bunx` only, never `npm`/`npx`.**
-- **Deterministic first, always.** Run ProposalGC before proposing any semantic edit — the free, zero-risk removals often clear enough that no judgment-call edit is needed.
+- USER files commit to the USER_DATA repo, not `~/.claude`. The commit tool in the intent's Tool contract follows the `LIFEOS/USER` symlink and commits there; a `~/.claude` commit captures nothing under `LIFEOS/USER/` and is a false safety net.
+- The autonomic memory loop may append proposals while you edit. If the tool reports a concurrent update, read the file again and include any new entries before writing.
+- Orchestrate ProposalGC, never reimplement it. Its free, zero-risk removals often clear enough that no judgment-call edit is needed.
 
 ## Examples
 
 ```
-/trim OPERATIONAL_RULES
-# → shows 53.8K/54K (99% FULL) → ProposalGC dry-run (0 removable) → ranks semantic
-#   trims (merge 3 overlapping ship-it rules, relocate CF-token doctrine to a reference)
-#   → applies approved ones behind the safety gate → commits to USER_DATA → re-checks: 47K/54K (87%)
+User: "/trim PREFERENCES"
+→ Trim intent
+→ Fictional example. PREFERENCES 40,000 → 30,000 B (−25%). The operator chose to move
+  skill-specific detail into a reference and approved the resulting edit.
 
-/trim
-# → no arg: BudgetCheck picks the worst file, then the same walkthrough
-```
-
-## Execution Log
-
-After completing the workflow, append a single JSONL entry:
-
-```bash
-echo '{"ts":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'","skill":"Trim","workflow":"Trim","input":"8_WORD_SUMMARY","status":"ok|error","duration_s":SECONDS}' >> ~/.claude/LIFEOS/MEMORY/SKILLS/execution.jsonl
+User: "/trim"
+→ Trim intent
+→ No arg, so the largest file in the always-on set by `wc -c` is trimmed the same way.
 ```

@@ -1,3 +1,6 @@
+/**
+ * @version 1.0.7.18
+ */
 // isa-utils.ts -- Shared ISA functions for hooks
 //
 // Used by: ISASync.hook.ts (PostToolUse), and any other hook that reads or
@@ -17,40 +20,73 @@
 // module reads ISA.md first and falls back to PRD.md for sessions created
 // before the rename. New sessions always write ISA.md.
 
-import { writeFileSync, readdirSync, statSync, existsSync, mkdirSync, appendFileSync } from 'fs';
-import { join, basename } from 'path';
+import { writeFileSync, readFileSync, readdirSync, realpathSync, statSync, existsSync, mkdirSync, appendFileSync } from 'fs';
+import { join, basename, dirname, resolve, type PlatformPath } from 'path';
 import { createHash } from 'crypto';
-import { paiPath } from './paths';
-import { effortToCanonicalELevel } from './effort';
+import { parseIsaClaimsText, isaBody, claimText, stripBulletPrefix, BRIDGE_HEADING_RE, claimsProgressText } from '../../LIFEOS/TOOLS/lib/IsaClaims';
+import { CRITERIA_HEADING_RE } from '../../LIFEOS/TOOLS/lib/IsaSections';
+import { invariant } from '../../LIFEOS/TOOLS/Invariant';
+import { uniKey } from '../../LIFEOS/TOOLS/lib/UnicodeKey'; // public discussion #3107
+import { lifeosPath, liveTreePath } from './paths';
+import { nativePath, rootRelativeKey } from './portable-path';
 import { appendWorkEvents, diffRegistry, foldToSnapshot, readLiveRegistry, workEventsPath } from './work-events';
+import { PHASE_TO_ASCENT, ascentTag, deriveAscent, isRunActive } from '../../LIFEOS/TOOLS/ascent';
 
 // ── v6.9.0: Resume After Complete tunables ────────────────────────────────
 // Constants live here per v6.9.0 doctrine "Tunable Parameters" section.
 const BUMP_COMPLETE_TIME_BOUND_MS = 24 * 60 * 60 * 1000; // 24h — bumpLastToolActivity skip threshold for complete sessions
-const ISA_REWORK_JSONL = paiPath('MEMORY', 'OBSERVABILITY', 'isa-rework.jsonl');
+const ISA_REWORK_JSONL = lifeosPath('MEMORY', 'OBSERVABILITY', 'isa-rework.jsonl');
 
-/** SHA-256 of the post-frontmatter body. Stable input for v6.9.0 B2 diff gate. */
-export function hashBody(content: string): string {
+function postFrontmatterBody(content: string): string {
   const fmMatch = content.match(/^---\n[\s\S]*?\n---\n?/);
   const body = fmMatch ? content.slice(fmMatch[0].length) : content;
   // Normalize line endings to immunize against CRLF/LF flips on save.
-  const normalized = body.replace(/\r\n/g, '\n');
-  return createHash('sha256').update(normalized).digest('hex');
+  return body.replace(/\r\n/g, '\n');
+}
+
+/** The body without its provenance section: the H2 headed exactly `## Log` or `## Verification`, up to
+ *  the next H2. Close-out lines land there after `phase: complete` (a DEFERRED-VERIFY waiver is "waived in
+ *  the Log"), and that is provenance, not rework. Every other section, `## Articulation Log` included,
+ *  stays in the hashed body (public issue #2286, @jppattn-lgtm). */
+function withoutProvenanceSection(body: string): string {
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of body.split('\n')) {
+    if (/^## /.test(line)) skipping = /^## (?:Log|Verification)\s*$/.test(line);
+    if (!skipping) out.push(line);
+  }
+  return out.join('\n');
+}
+
+/** SHA-256 of the post-frontmatter body, minus the provenance section. Stable input for v6.9.0 B2 diff gate. */
+export function hashBody(content: string): string {
+  return createHash('sha256').update(withoutProvenanceSection(postFrontmatterBody(content))).digest('hex');
+}
+
+/** The hash hashBody produced before the provenance section was excluded: the whole post-frontmatter body.
+ *  Rows written by an older ISASync still carry it, so the rewind gate compares against it as well. */
+export function hashBodyLegacy(content: string): string {
+  return createHash('sha256').update(postFrontmatterBody(content)).digest('hex');
 }
 
 /** Append one Decisions row to the body. Inserts under `## Decisions` heading,
  *  creating the section if missing. v6.9.0 invariant: every auto-rewind logs
  *  one row so the principal can audit the rewind inline. */
-function appendDecisionRow(content: string, ts: string, newIteration: number): string {
+export function appendDecisionRow(content: string, ts: string, newIteration: number): string {
   const row = `- D-auto-${ts}: Auto-resumed from complete to learn at ${ts} — iteration ${newIteration}`;
   const decisionsRe = /(\n## Decisions\n)([\s\S]*?)(\n## |\n---\n|$)/;
   const match = content.match(decisionsRe);
   if (match) {
-    return content.replace(decisionsRe, `${match[1]}${match[2].trimEnd()}\n${row}\n${match[3]}`);
+    // A function replacer preserves literal dollar amounts in Decisions. With
+    // a replacement string, sequences such as `$1` and `$&` are expanded.
+    // public PR #2045, @alexfry-axeai
+    return content.replace(decisionsRe, () => `${match[1]}${match[2].trimEnd()}\n${row}\n${match[3]}`);
   }
-  // No Decisions section yet — append before Changelog if present, else end.
-  const changelogIdx = content.indexOf('\n## Changelog');
-  const insertAt = changelogIdx > 0 ? changelogIdx : content.length;
+  // No Decisions section yet — append before the learning-trail section if present
+  // (## Learning, or the legacy ## Changelog alias for pre-rename ISAs), else end.
+  const learningIdx = content.indexOf('\n## Learning');
+  const trailIdx = learningIdx > 0 ? learningIdx : content.indexOf('\n## Changelog');
+  const insertAt = trailIdx > 0 ? trailIdx : content.length;
   return content.slice(0, insertAt) + `\n## Decisions\n\n${row}\n` + content.slice(insertAt);
 }
 
@@ -58,13 +94,14 @@ function appendDecisionRow(content: string, ts: string, newIteration: number): s
  *  must never block the sync. */
 function appendISAReworkEvent(record: Record<string, unknown>): void {
   try {
-    mkdirSync(join(paiPath('MEMORY'), 'OBSERVABILITY'), { recursive: true });
+    mkdirSync(lifeosPath('MEMORY', 'OBSERVABILITY'), { recursive: true });
     appendFileSync(ISA_REWORK_JSONL, JSON.stringify(record) + '\n');
   } catch { /* silent — observability must not break sync */ }
 }
 
-export const WORK_DIR = paiPath('MEMORY', 'WORK');
-export const WORK_JSON = paiPath('MEMORY', 'STATE', 'work.json');
+export const WORK_DIR = lifeosPath('MEMORY', 'WORK');
+export const WORK_JSON = lifeosPath('MEMORY', 'STATE', 'work.json');
+const currentWorkJson = () => lifeosPath('MEMORY', 'STATE', 'work.json');
 
 // Canonical artifact filename (v4.1.0+) and the legacy fallback we still read.
 export const ARTIFACT_FILENAME = 'ISA.md';
@@ -77,7 +114,17 @@ export const LEGACY_ARTIFACT_FILENAME = 'PRD.md';
  * exists. This is the SINGLE place the read fallback lives — every hook that
  * reads the per-session artifact must route through here.
  */
+/**
+ * A work slug names one directory directly under MEMORY/WORK: no separators, no "..", nothing absolute.
+ * Slugs reach the hooks from ISA frontmatter and the work registry, both of which a session writes, so a
+ * slug like "../../x" would point a hook's write outside the work tree (v10 sweep, Sol sol-078/sol-081).
+ */
+export function isSafeSlug(slug: unknown): slug is string {
+  return typeof slug === 'string' && /^[A-Za-z0-9_][A-Za-z0-9._-]{0,199}$/.test(slug) && !slug.includes('..');
+}
+
 export function findArtifactPath(slug: string): string | null {
+  if (!isSafeSlug(slug)) return null;
   const dir = join(WORK_DIR, slug);
   const isa = join(dir, ARTIFACT_FILENAME);
   if (existsSync(isa)) return isa;
@@ -109,13 +156,32 @@ export function findLatestISA(): string | null {
 /** @deprecated use findLatestISA — alias kept so older imports keep compiling. */
 export const findLatestPRD = findLatestISA;
 
+/**
+ * Strip a trailing YAML comment from a raw scalar — but only when the `#` sits
+ * OUTSIDE quotes. `phase: complete   # REQUIRED` (ISAFormat.md's own template
+ * style) must parse as `complete`, while `task: "fix #1787"` keeps its `#1787`.
+ * (public issue #1792, @waveman2020-sudo)
+ */
+function stripTrailingYamlComment(raw: string): string {
+  let inSingle = false, inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || raw[i - 1] === ' ' || raw[i - 1] === '\t')) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw;
+}
+
 export function parseFrontmatter(content: string): Record<string, string> | null {
   const match = content.match(/^---\n([\s\S]*?)\n---/);
   if (!match) return null;
   const fm: Record<string, string> = {};
   for (const line of match[1].split('\n')) {
     const idx = line.indexOf(':');
-    if (idx > 0) fm[line.slice(0, idx).trim()] = line.slice(idx + 1).trim().replace(/^["']|["']$/g, '');
+    if (idx > 0) fm[line.slice(0, idx).trim()] = stripTrailingYamlComment(line.slice(idx + 1).trim()).replace(/^["']|["']$/g, '');
   }
   return fm;
 }
@@ -143,43 +209,97 @@ export function writeFrontmatterField(content: string, field: string, value: str
 //   ## ISC Criteria
 //   ## IDEAL STATE CRITERIA (Verification Criteria)
 //     ### Criteria               (sub-heading inside IDEAL STATE block)
+//   ## Claims                    (Algorithm v8 vocabulary)
+//   ## Features                  (spec v2.16.0 — feature-block ISAs: criteria live
+//                                 in `### F<n>` blocks under `## Features`)
 // Case-insensitive. Section ends at the next `## ` (H2) heading, `---`, or EOF.
+// `## Claims` (legacy) and `## Criteria` must anchor at the word so `## Anti-criteria` and
+// `## Anti-claims` never match as the section start (anti-criteria are a separate H2 and stay excluded).
 //
 // The regex INCLUDES `### Criteria` so ISAs using the v4.0 template layout
 // (`## IDEAL STATE CRITERIA` + `### Criteria` sub-heading) parse correctly.
-export const CRITERIA_HEADING_RE =
-  /^(?:##\s+(?:ISC\s+)?Criteria\b[^\n]*|##\s+IDEAL\s+STATE\s+CRITERIA\b[^\n]*|###\s+Criteria\b[^\n]*)$/im;
+// Without the Claims variant, every v8-vocabulary ISA parsed as zero criteria:
+// no criterion cards, no body-count progress, no criteria fallback on the board
+//
+// `## Features` is LAST in the alternation and only wins when no earlier
+// criteria heading exists. In feature-block ISAs (v2.16.0) `## Features` holds
+// the ISCs (nested under `### F<n>` sub-headings, which are H3 so the section
+// runs to the next H2); legacy ISAs keep a `## Claims`/`## Criteria` section
+// that sorts before their `## Features` pointer table, so they are unaffected —
+// and a legacy pointer table has no `- [ ]` lines to mis-parse regardless.
+// The regex is generated from SECTION_ALIASES in LIFEOS/TOOLS/lib/IsaSections, the one list of section names, and
+// imported here rather than copied by hand (public discussion #3087, @drpaulobernardy).
+export { CRITERIA_HEADING_RE };
 
 // Canonical heading the template emits and migrations target.
 // Short, unambiguous, what most live ISAs already use.
-export const CANONICAL_CRITERIA_HEADING = '## ISC Criteria';
+export const CANONICAL_CRITERIA_HEADING = '## Criteria';
 
-// Returns the criteria-section body (without the heading line), or null if no
-// recognized heading was found. Used by both countCriteria and parseCriteriaList
-// so they stay in lockstep.
-export function extractCriteriaSection(content: string): string | null {
-  const headingMatch = CRITERIA_HEADING_RE.exec(content);
-  if (!headingMatch || headingMatch.index === undefined) return null;
-  const startOfBody = headingMatch.index + headingMatch[0].length;
-  const rest = content.slice(startOfBody);
-  // End at the next H2 (`## ` but not `### `), a YAML doc terminator, or EOF.
-  const endMatch = rest.match(/\n##\s+(?!#)|\n---\s*\n/);
-  const body = endMatch ? rest.slice(0, endMatch.index) : rest;
-  return body;
+// Char spans (body start, body end) of every counted section: the first criteria
+// heading plus each `## Bridge Criteria` H2. A span ends at the next H2 (`## `
+// but not `### `), a YAML doc terminator, or EOF. Anti-criteria sections are not
+// spans, by design. public issue #2186, @Bowlerjim
+const SECTION_END_RE = /\n##\s+(?!#)|\n---\s*\n/;
+function criteriaSectionSpans(text: string): Array<[number, number]> {
+  const starts: number[] = [];
+  const primary = CRITERIA_HEADING_RE.exec(text);
+  if (primary) starts.push(primary.index + primary[0].length);
+  for (const m of text.matchAll(new RegExp(BRIDGE_HEADING_RE.source, 'gim'))) starts.push(m.index! + m[0].length);
+  return starts.map((start): [number, number] => {
+    const end = text.slice(start).match(SECTION_END_RE);
+    return [start, end ? start + end.index! : text.length];
+  });
 }
 
+// Returns the criteria-section body (without the heading line), or null if no
+// recognized heading was found. Bridge Criteria bodies are appended. Used by both
+// countCriteria and parseCriteriaList so they stay in lockstep.
+export function extractCriteriaSection(content: string): string | null {
+  const spans = criteriaSectionSpans(content);
+  if (spans.length === 0) return null;
+  return spans.map(([s, e]) => content.slice(s, e)).join('\n');
+}
+
+// Checkbox lines at ANY indent, minus parents: a line whose next non-blank line
+// is a deeper-indented checkbox is an aggregation, not an atomic criterion
+// (ISAFormat § nesting: "leaves are atomic testable criteria; parents are
+// aggregations"). Column-anchored `/^- \[/` counted the parents and dropped every
+// leaf, so a nested ISA reported 1/2 for three criteria. Lines come back trimmed so
+// the ID parsers below keep their `^- \[` anchors. public issue #1938, @mj-deving
+export function leafCheckboxLines(body: string): string[] {
+  const lines = body.split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)- \[[ x~]\]/);
+    if (!m) continue;
+    let j = i + 1;
+    while (j < lines.length && !lines[j].trim()) j++;
+    const next = j < lines.length ? lines[j].match(/^(\s*)- \[[ x~]\]/) : null;
+    if (next && next[1].length > m[1].length) continue;
+    out.push(lines[i].trimStart());
+  }
+  return out;
+}
+
+// countCriteria counts ONLY the first Claims (legacy)/Criteria/Features section body plus Bridge
+// Criteria (regression-locked by test/hooks/lib/isa-claims-parse.test.ts, "## Anti-claims is not
+// the section start"). parseCriteriaList does not: it lists exactly the claims the canonical
+// count (IsaClaims claimsProgress) counts, every criteria section, `## Anti-criteria` included,
+// tombstones excluded, so a registry row's list and progress use the same criteria.
+
+// Deliberately NOT migrated onto the canonical parser: this consumer's historical
+// contract (SessionCleanup, hooks/SessionCleanup.hook.ts) counts ANY checkbox line in
+// the section regardless of whether its text carries a recognizable criterion id — the
+// canonical parser requires an id match even for checkbox lines, which silently dropped
+// plain-text checkbox fixtures (`- [x] a`) that SessionCleanup's tests depend on.
+// parseCriteriaList below, by contrast, has always required an id match, so it migrates
+// cleanly onto the canonical claims.
 export function countCriteria(content: string): { checked: number; total: number } {
   const body = extractCriteriaSection(content);
   if (body === null) return { checked: 0, total: 0 };
-  const lines = body.split('\n').filter(l => l.match(/^- \[[ x]\]/));
+  const lines = leafCheckboxLines(body);
   const checked = lines.filter(l => l.startsWith('- [x]')).length;
   return { checked, total: lines.length };
-}
-
-export interface ModeTransition {
-  mode: 'minimal' | 'native' | 'algorithm';
-  startedAt: number;       // epoch ms
-  endedAt?: number;        // undefined = current
 }
 
 export interface RatingPulse {
@@ -205,29 +325,24 @@ export interface SessionEntry {
   sessionUUID?: string;
   phase: string;
   progress: string;
-  effort: string;
-  mode: string;
   started: string;
   updatedAt: string;
   criteria?: CriterionEntry[];
-  phaseHistory?: any[];
   iteration?: number;
-  // Mode transition tracking
-  currentMode?: 'minimal' | 'native' | 'algorithm';
-  modeHistory?: ModeTransition[];
-  // MINIMAL session tracking
   ratings?: RatingPulse[];
-  minimalCount?: number;
   // Enriched pipeline data
   capabilities?: string[];      // Skills/capabilities selected for this session
   agents?: AgentEntry[];        // Agents active in this session
+  // 2026-07-14 deep strip: effort/mode/currentMode/modeHistory/minimalCount/
+  // phaseHistory are no longer written. Legacy rows may still carry them;
+  // readers must tolerate unknown keys (they already do — JSON passthrough).
 }
 
 export interface CriterionEntry {
   id: string;
   description: string;
   type: 'criterion' | 'anti-criterion';
-  status: 'pending' | 'completed';
+  status: 'pending' | 'completed' | 'partial';
   createdInPhase?: string;  // Phase when first added to ISA
   /**
    * Legacy category code from pre-v5.3.0 ISAs ([F]/[S]/[B]/[N]/[E]/[A]).
@@ -249,52 +364,22 @@ export interface CriterionEntry {
 const VALID_CATEGORIES = new Set(['F', 'S', 'B', 'N', 'E', 'A']);
 
 export function parseCriteriaList(content: string): CriterionEntry[] {
-  const body = extractCriteriaSection(content);
-  if (body === null) return [];
-  return body.split('\n')
-    .filter(l => l.match(/^- \[[ x]\]/))
-    .map((line): CriterionEntry | null => {
-      const checked = line.startsWith('- [x]');
-
-      // Primary parse (Algorithm v5.3.0+): `- [x] ISC-1: description` — bare ISC ID, `:` required.
-      // Backward-compat: also accepts pre-v5.3.0 bracketed format `- [x] ISC-1 [F]: description`
-      // and legacy nested `- [x] ISC-1 [F][grep]: description`.
-      let textMatch = line.match(/^- \[[ x]\]\s*(ISC-[\w-]+)(?:\s+\[([A-Za-z]+)\](?:\[\w+\])?)?:\s*(.*)/);
-
-      // Fallback: no trailing `:` — e.g. `- [x] ISC-1 description` or
-      // `- [x] ISC-1 [COMPLETE] description` (status word in brackets, no colon).
-      // Accept the line but strip any non-category bracket tokens from the text.
-      if (!textMatch) {
-        const loose = line.match(/^- \[[ x]\]\s*(ISC-[\w-]+)\s+(.*)/);
-        if (loose) {
-          const rest = loose[2].replace(/\[[A-Za-z]+\]\s*/g, '').trim();
-          if (rest.length > 0) {
-            textMatch = [line, loose[1], undefined as unknown as string, rest] as RegExpMatchArray;
-          }
-        }
-      }
-      if (!textMatch) return null;
-
-      const id = textMatch[1];
-      const rawCategory = textMatch[2];
-      // Only accept real category codes; drop captured status words like COMPLETE/DONE/WIP.
-      const category = rawCategory && VALID_CATEGORIES.has(rawCategory.toUpperCase())
-        ? rawCategory.toUpperCase()
-        : undefined;
-      const description = textMatch[3].trim();
-      // Algorithm v5.5.0+: anti-criteria detected by `Anti:` prose prefix on the description.
-      // Backward-compat: legacy ISAs (v5.3.0–v5.4.0) used `ISC-A-N` numbering; the `id.includes('-A-')`
-      // fallback keeps those classified correctly. Domain-prefixed IDs like `ISC-CLI-3` are unaffected.
-      const isAnti = /^Anti:\s/i.test(description) || id.includes('-A-');
-      return {
-        id,
-        description,
-        type: isAnti ? 'anti-criterion' as const : 'criterion' as const,
-        status: checked ? 'completed' as const : 'pending' as const,
-        category,
-      };
-    })
-    .filter((c): c is CriterionEntry => c !== null);
+  const lines = isaBody(content).split(/\r?\n/);
+  return parseIsaClaimsText(content).claims.filter(claim => !claim.dropped).map(claim => {
+    const raw = lines[claim.line - 1]!;
+    const parsed = claimText(stripBulletPrefix(raw));
+    const rest = claim.source === 'table'
+      ? raw.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).filter(cell => claimText(cell)?.id !== claim.id).join(' | ').trim()
+      : parsed!.body;
+    const categoryToken = rest.match(/^\[([A-Za-z]+)\](?:\[\w+\])?:/)?.[1]?.toUpperCase();
+    const category = categoryToken && VALID_CATEGORIES.has(categoryToken) ? categoryToken : undefined;
+    const description = rest.replace(/^(?:\[[A-Za-z]+\](?:\[\w+\])?:?\s*)+/, '').trim();
+    return {
+      id: claim.id, description, category,
+      type: claim.anti || claim.id.includes('-A-') ? 'anti-criterion' : 'criterion',
+      status: claim.status === 'partial' ? 'partial' : claim.checked ? 'completed' : 'pending',
+    };
+  });
 }
 
 // ── Intent/context extraction (empty-state UI fallback) ──────────────────
@@ -349,9 +434,12 @@ export type CriteriaParseWarning =
   | null;
 
 export function diagnoseCriteria(content: string): CriteriaParseWarning {
+  const canonical = parseIsaClaimsText(content);
+  if (canonical.claims.length > 0) return null;
+  if (canonical.diagnostics.length > 0) return 'all-dropped';
   const body = extractCriteriaSection(content);
   if (body === null) return 'missing-section';
-  const checkboxLines = body.split('\n').filter(l => l.match(/^- \[[ x]\]/));
+  const checkboxLines = leafCheckboxLines(body);
   if (checkboxLines.length === 0) return 'empty-section';
   const parsed = parseCriteriaList(content);
   if (parsed.length === 0) return 'all-dropped';
@@ -457,65 +545,78 @@ export function parseCapabilities(content: string): string[] {
  */
 export function getSessionAgents(sessionUUID: string): AgentEntry[] {
   try {
-    const eventsPath = paiPath('MEMORY', 'OBSERVABILITY', 'subagent-events.jsonl');
+    const eventsPath = lifeosPath('MEMORY', 'OBSERVABILITY', 'subagent-events.jsonl');
     if (!existsSync(eventsPath)) return [];
-
-    // Use execSync with tail for performance — only read last 200 lines
-    const { execSync } = require('child_process');
-    const raw: string = execSync(`tail -200 "${eventsPath}"`, {
-      encoding: 'utf-8',
-      timeout: 30, // 30ms hard cap
-    });
-
-    const agents: Map<string, AgentEntry> = new Map();
-
-    for (const line of raw.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const event = JSON.parse(line);
-        if (event.session_id !== sessionUUID) continue;
-
-        // Build a unique key from subagent_id (or fallback to timestamp for unknown)
-        const agentKey = event.subagent_id && event.subagent_id !== 'unknown'
-          ? event.subagent_id
-          : `agent-${event.timestamp}`;
-
-        const name = event.subagent_id && event.subagent_id !== 'unknown'
-          ? event.subagent_id
-          : (event.prompt_preview ? event.prompt_preview.slice(0, 40) : 'Subagent');
-
-        const agentType = event.subagent_type && event.subagent_type !== 'unknown'
-          ? event.subagent_type
-          : (event.subagent_model && event.subagent_model !== 'unknown' ? event.subagent_model : 'agent');
-
-        // Determine status based on event type
-        let status: 'active' | 'idle' | 'completed' = 'active';
-        if (event.event === 'subagent_complete' || event.event === 'subagent_end') {
-          status = 'completed';
-        }
-
-        // Infer phase from the timestamp relative to the session's phase history
-        // For now, use the event type as a proxy
-        const phase = event.phase || 'BUILD';
-
-        agents.set(agentKey, {
-          name,
-          agentType,
-          status,
-          task: event.prompt_preview && event.prompt_preview.length > 0
-            ? event.prompt_preview.slice(0, 80)
-            : undefined,
-          phase,
-        });
-      } catch {
-        // Skip malformed lines
-      }
-    }
-
-    return Array.from(agents.values());
+    return agentsFromEvents(readAgentEventTail(eventsPath), sessionUUID);
   } catch {
     return [];
   }
+}
+
+/**
+ * Event names that close an agent on the board. The producers write `subagent_stop`
+ * (hooks/AgentInvocation.hook.ts, the LifeOSHooks poller and its Skill-return mark); the
+ * two older names are kept for old log lines. `subagent_spawned_async` is a launch, never a stop.
+ * Until 2026-10-11 only the two older names counted, and no producer wrote them, so every
+ * agent on the Pulse work board stayed "active" forever.
+ */
+export const AGENT_STOP_EVENTS: ReadonlySet<string> = new Set(['subagent_stop', 'subagent_complete', 'subagent_end']);
+
+/**
+ * The session's agents from raw subagent-event lines, last event per agent wins its status.
+ * A stop line carries no prompt_preview, type or phase, so those are kept from the agent's
+ * earlier lines rather than blanked.
+ */
+export function agentsFromEvents(raw: string, sessionUUID: string): AgentEntry[] {
+  const agents: Map<string, AgentEntry> = new Map();
+
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const event = JSON.parse(line);
+      if (event.session_id !== sessionUUID) continue;
+
+      // Build a unique key from subagent_id (or fallback to timestamp for unknown)
+      const agentKey = event.subagent_id && event.subagent_id !== 'unknown'
+        ? event.subagent_id
+        : `agent-${event.timestamp}`;
+      const prev = agents.get(agentKey);
+
+      const name = event.subagent_id && event.subagent_id !== 'unknown'
+        ? event.subagent_id
+        : (event.prompt_preview ? event.prompt_preview.slice(0, 40) : 'Subagent');
+
+      const agentType = event.subagent_type && event.subagent_type !== 'unknown'
+        ? event.subagent_type
+        : (event.subagent_model && event.subagent_model !== 'unknown' ? event.subagent_model : (prev?.agentType ?? 'agent'));
+
+      const status: 'active' | 'idle' | 'completed' = AGENT_STOP_EVENTS.has(event.event) ? 'completed' : 'active';
+
+      // Infer phase from the timestamp relative to the session's phase history
+      // For now, use the event type as a proxy
+      const phase = event.phase || prev?.phase || 'BUILD';
+
+      agents.set(agentKey, {
+        name,
+        agentType,
+        status,
+        task: event.prompt_preview && event.prompt_preview.length > 0
+          ? event.prompt_preview.slice(0, 80)
+          : prev?.task,
+        phase,
+      });
+    } catch {
+      // Skip malformed lines
+    }
+  }
+
+  return Array.from(agents.values());
+}
+
+export function readAgentEventTail(eventsPath: string, spawnSync = Bun.spawnSync): string {
+  const result = spawnSync(["tail", "-200", eventsPath], { stdout: "pipe", stderr: "pipe", timeout: 3000 });
+  if (result.exitCode !== 0) throw new Error(`tail exited ${result.exitCode}`);
+  return result.stdout.toString();
 }
 
 // Pre-write baseline for diff-based event emission (2026-06-10, work-events).
@@ -524,10 +625,56 @@ export function getSessionAgents(sessionUUID: string): AgentEntry[] {
 // diff against THEIR OWN baseline — a shared slot would emit phantom diffs.
 const registryBaselines = new WeakMap<object, { sessions: Record<string, any> }>();
 
+/**
+ * Recompute a row's denormalized `ascent` blob from its OWN phase + progress.
+ * Returns true when the blob changed.
+ *
+ * THE one derivation site for the field. It exists because `ascent` is derived
+ * state stored on the row (so the bash status line can be a pure `jq` read),
+ * which means every writer that moves `phase` or `progress` must recompute it —
+ * and two of the three writers didn't (found 2026-07-30): `WorkReconcile` moved
+ * a row to `climbing 6/7` while its blob still said 📐 Marking, and
+ * `SessionCleanup` stamped `complete` while the blob still said 🧗 Ascending.
+ * A row that disagrees with itself makes the tab, the status line and the board
+ * disagree with each other, which is the exact failure the one-table design
+ * exists to prevent. Call this instead of building the blob by hand.
+ */
+export function applyAscent(session: Record<string, any>): boolean {
+  const [done, total] = String(session.progress || '0/0')
+    .split('/')
+    .map((n) => parseInt(n, 10) || 0);
+  // `tracked` comes from the row, never hardcoded: a placeholder row (no `isa`)
+  // is a TRAVERSE row, and hardcoding true derived 📐 Marking for it. That was
+  // harmless only by evaluation order — SessionCleanup stamps phase=complete
+  // first, and deriveAscent's cairn early-return precedes its tracked check, so
+  // a coincidence was carrying a correctness burden (Astra review 2026-07-30, F2).
+  //
+  // `active` likewise comes from the row's own recency, through the table's
+  // shared thresholds. Hardcoding it true made ⛺ Camped unreachable on the
+  // status line — a permanent state with a defined meaning that no row could
+  // ever hold, so a run whose session died kept claiming 🧗 Ascending forever
+  // (Forge audit M2). Pulse already derived this correctly from the same fields;
+  // now both read the same constants.
+  const next = ascentTag(
+    deriveAscent({
+      phase: session.phase,
+      tracked: !!session.isa,
+      active: isRunActive(session),
+      done,
+      total,
+    }),
+  );
+  // Full-tag compare, not key-only: a table edit (icon, label, colour) must
+  // propagate to live rows too, or the board keeps rendering last week's glyph.
+  if (JSON.stringify(session.ascent) === JSON.stringify(next)) return false;
+  session.ascent = next;
+  return true;
+}
+
 export function readRegistry(): { sessions: Record<string, any> } {
   // Live view: derived snapshot + replay of appended-but-unfolded events.
   // Read-only — never appends, never folds.
-  const live = readLiveRegistry(WORK_JSON, workEventsPath());
+  const live = readLiveRegistry(currentWorkJson(), workEventsPath());
   registryBaselines.set(live, JSON.parse(JSON.stringify(live)));
   return live;
 }
@@ -537,10 +684,14 @@ export function readRegistry(): { sessions: Record<string, any> } {
  * `complete` because a session that JUST completed in this same harness turn
  * still wants to be matched at SessionEnd (so completion hooks can act on it).
  * Excludes `native` and `starting` — those are placeholder phases.
+ *
+ * Derived from the ascent phase map rather than hand-listed: the hand-listed
+ * version silently lost `scoping` and `climbing` when the vocabulary moved in
+ * 8.x, which made every current-vocabulary run invisible here (found 2026-07-27).
  */
-const ACTIVE_LOOKUP_PHASES = new Set([
-  'observe', 'think', 'plan', 'build', 'execute', 'verify', 'learn', 'complete',
-]);
+const ACTIVE_LOOKUP_PHASES = new Set(
+  Object.keys(PHASE_TO_ASCENT).filter((p) => !['native', 'idle', 'starting'].includes(p)),
+);
 
 /** Numeric timestamp from a session's `updatedAt` (falling back to `started`). */
 function sessionAliveMs(session: Record<string, any>): number {
@@ -576,13 +727,14 @@ export function findActiveSessionByUUID(
 }
 
 export function writeRegistry(reg: { sessions: Record<string, any> }, src?: string): void {
-  mkdirSync(join(paiPath('MEMORY'), 'STATE'), { recursive: true });
+  mkdirSync(join(lifeosPath('MEMORY'), 'STATE'), { recursive: true });
   // Event-sourced write path (2026-06-10): emit field-level diff events to
   // work-events.jsonl, then fold log → snapshot under the lock. work.json is
   // now a DERIVED view — hand-edits to it are erased by the next fold.
   const writer = src || basename(process.argv[1] || '') || 'unknown';
   const baseline = registryBaselines.get(reg);
-  const prev = baseline ?? readLiveRegistry(WORK_JSON, workEventsPath());
+  const workJson = currentWorkJson();
+  const prev = baseline ?? readLiveRegistry(workJson, workEventsPath());
   let events = diffRegistry(prev, reg, writer);
   if (!baseline) {
     // FALLBACK BASELINE (caller wrote a registry object it didn't get from
@@ -597,7 +749,7 @@ export function writeRegistry(reg: { sessions: Record<string, any> }, src?: stri
     if (suppressed.length > 0) {
       try {
         appendFileSync(
-          join(paiPath('MEMORY'), 'OBSERVABILITY', 'work-anomalies.jsonl'),
+          lifeosPath('MEMORY', 'OBSERVABILITY', 'work-anomalies.jsonl'),
           JSON.stringify({
             ts: new Date().toISOString(),
             type: 'work-events.fallback-baseline-suppressed',
@@ -611,87 +763,41 @@ export function writeRegistry(reg: { sessions: Record<string, any> }, src?: stri
   if (events.length > 0) appendWorkEvents(events);
   // A lock-contended fold is safely skipped: events are durable in the log,
   // every reader replays the suffix, and the next writer folds them in.
-  foldToSnapshot(WORK_JSON, workEventsPath());
+  foldToSnapshot(workJson, workEventsPath());
   registryBaselines.set(reg, JSON.parse(JSON.stringify(reg)));
 }
 
 // ── Phase tracking (single-source: ISA frontmatter) ───────────────────────
 //
-// 2026-04-27: Voice phase capture was removed. ISA frontmatter is the SOLE
-// writer of phaseHistory and `session.phase`. The PhaseSource type retains
-// 'voice' and 'merged' for BACKWARD READ compatibility — work.json files
-// written before this change still contain those values, and parsing must
-// not crash on them. New writes only emit 'isa'.
+// 2026-07-14 (agents-dashboard deep strip): the per-transition phaseHistory
+// pipeline (PhaseEntry/appendPhase) was removed with the phase ceremony —
+// `session.phase` (the minimal lifecycle value from ISA frontmatter) is the
+// only phase state written. Run-progress history lives in work-events.jsonl,
+// which the ClimbChart folds. Legacy rows still carrying phaseHistory parse
+// fine; nothing reads the field.
 
-export type PhaseSource = 'voice' | 'isa' | 'merged';
+function registryIsaPath(isaPath: string): string {
+  const lifeosDir = lifeosPath();
+  // A desktop-app worktree path is stored as its live-tree twin, so the row stays relative to
+  // LIFEOS_DIR and WorkReconcile can find the ISA (public issue #2396, @jacobo-ortiz).
+  const live = liveTreePath(isaPath);
+  const lexical = rootRelativeKey(lifeosDir, live);
+  if (lexical) return lexical;
 
-export interface PhaseEntry {
-  phase: string;          // uppercased (OBSERVE, THINK, PLAN, BUILD, EXECUTE, VERIFY, LEARN, COMPLETE)
-  startedAt: number;      // epoch ms — set when ISASync sees the new phase
-  completedAt?: number;   // epoch ms — set when next phase arrives
-  criteriaCount: number;  // enriched by ISASync
-  agentCount: number;     // enriched by ISASync
-  source?: PhaseSource;   // new entries: 'isa'. Legacy 'voice'/'merged'/'prd' parse as historical.
-}
-
-/**
- * Append a phase transition to phaseHistory with dual-source dedup.
- *
- * - Same phase, same/legacy source → no-op (duplicate guard)
- * - Same phase, different source   → upgrade source to 'merged' (voice+ISA confirmed)
- * - Different phase                → close previous (completedAt = now), push new entry
- *
- * Mutates `phaseHistory` in place AND returns it for chaining.
- * `startedAt` is set from the first source to arrive — subsequent confirmations don't overwrite.
- *
- * Legacy 'prd' source values written by older builds are treated as 'isa' for
- * dedup purposes — same semantic meaning, just renamed.
- */
-export function appendPhase(
-  phaseHistory: PhaseEntry[],
-  newPhase: string,
-  source: PhaseSource
-): PhaseEntry[] {
-  const upperPhase = newPhase.toUpperCase();
-  const now = Date.now();
-  const last = phaseHistory.length > 0 ? phaseHistory[phaseHistory.length - 1] : null;
-
-  // Normalize legacy 'prd' source to 'isa' so old phase entries dedup cleanly
-  // against new ISA-sourced ones.
-  const normalize = (s: PhaseSource | undefined): PhaseSource =>
-    (s as unknown as string) === 'prd' ? 'isa' : (s ?? 'isa');
-
-  const incomingSource = normalize(source);
-
-  if (last && last.phase === upperPhase) {
-    // Same phase — dedup/upgrade
-    const existingSource: PhaseSource = normalize(last.source);
-    if (existingSource !== incomingSource && existingSource !== 'merged') {
-      last.source = 'merged';
-    }
-    return phaseHistory;
+  let real: string;
+  try { real = realpathSync(live); } catch { return live; }
+  for (const prefix of ['MEMORY', 'USER', '']) {
+    try {
+      const key = rootRelativeKey(realpathSync(join(lifeosDir, prefix)), real);
+      if (key) return prefix ? prefix + '/' + key : key;
+    } catch { /* an unprovisioned root cannot own this ISA */ }
   }
-
-  // New phase transition — close previous
-  if (last && !last.completedAt) {
-    last.completedAt = now;
-  }
-
-  phaseHistory.push({
-    phase: upperPhase,
-    startedAt: now,
-    criteriaCount: 0,
-    agentCount: 0,
-    source: incomingSource,
-  });
-
-  return phaseHistory;
+  return live;
 }
 
 export function syncToWorkJson(fm: Record<string, string>, isaPath: string, content?: string, sessionId?: string): void {
   if (!fm.slug) return;
-  const paiDir = paiPath();
-  const relativeIsa = isaPath.replace(paiDir + '/', '');
+  const relativeIsa = registryIsaPath(isaPath);
   const registry = readRegistry();
 
   // Wave 1 (2026-05-23): frontmatter field-name normalization. ISAs in the wild
@@ -704,10 +810,10 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
   // Migration: if there's a 'starting' or 'native' placeholder entry for this session UUID,
   // remove it. ISASync replaces it with the full ISA-based entry keyed by fm.slug.
   // This prevents duplicates when Algorithm sessions initially get a lightweight entry
-  // from SessionAutoName, then get a full entry from ISASync.
+  // from PromptProcessing's naming step, then get a full entry from ISASync.
   if (sessionId) {
     for (const [slug, session] of Object.entries(registry.sessions) as [string, any][]) {
-      if (session.sessionUUID === sessionId && (session.mode === 'starting' || session.mode === 'native') && slug !== fm.slug) {
+      if (session.sessionUUID === sessionId && (session.phase === 'starting' || session.phase === 'native') && slug !== fm.slug) {
         delete registry.sessions[slug];
         break;
       }
@@ -718,14 +824,36 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
   let newPhase = fm.phase || 'observe';
   const timestamp = new Date().toISOString();
 
+  // Cross-session slug contention — the hazard #1466/#1521 were about: THIS
+  // slug is being written by a session other than the one that owns the row,
+  // while that owner is still active. Several ISAs under one UUID (one session
+  // working several items) is supported by current-work-dir.ts and is not
+  // logged. Best-effort observability; never blocks the sync.
+  // public issue #1948, @pybe
+  if (sessionId && existing.sessionUUID && existing.sessionUUID !== sessionId
+      && (existing.phase || '').toLowerCase() !== 'complete' && isRunActive(existing)) {
+    try {
+      const observabilityDir = lifeosPath('MEMORY', 'OBSERVABILITY');
+      mkdirSync(observabilityDir, { recursive: true });
+      console.error('[work-anomaly] slug contention', fm.slug, existing.sessionUUID, '→', sessionId);
+      appendFileSync(join(observabilityDir, 'work-anomalies.jsonl'), JSON.stringify({
+        ts: timestamp, kind: 'slug-contention', slug: fm.slug, owner_uuid: existing.sessionUUID, writer_uuid: sessionId,
+      }) + '\n');
+    } catch { /* silent — observability must not break sync */ }
+  }
+
   // ── v6.9.0: Resume After Complete ────────────────────────────────────────
   // Edit landed on a complete ISA AND body content changed → auto-rewind to
   // phase=learn, iteration++, write-back to ISA frontmatter, append Decisions
   // row, append observability event. Frozen ISAs (frontmatter `frozen: true`)
   // bypass.
-  const incomingBodyHash = content ? hashBody(content) : (existing.bodyHash || '');
+  let incomingBodyHash = content ? hashBody(content) : (existing.bodyHash || '');
+  let persistedBodyLength = content ? content.length : 0;
   const isFrozen = fm.frozen === 'true' || fm.frozen === true as unknown as string;
-  const bodyChanged = !existing.bodyHash || existing.bodyHash !== incomingBodyHash;
+  // A row stamped by the older full-body hash is unchanged when it matches that hash of the incoming body,
+  // so the upgrade never rewinds a completed ISA nobody edited (public issue #2286, @jppattn-lgtm).
+  const bodyChanged = !existing.bodyHash
+    || (existing.bodyHash !== incomingBodyHash && !(content && existing.bodyHash === hashBodyLegacy(content)));
   const completeInRegistry = existing.phase === 'complete';
   const completeInFrontmatter = (fm.phase || '').toLowerCase() === 'complete';
   const shouldResume = completeInRegistry && completeInFrontmatter && bodyChanged && !isFrozen && !!content;
@@ -749,6 +877,11 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
       updated = writeFrontmatterField(updated, 'resumed_from_phase', 'complete');
       updated = appendDecisionRow(updated, timestamp, newIteration);
       writeFileSync(isaPath, updated);
+      // Invariant: the persisted bodyHash must describe the body actually on
+      // disk. The rewind just mutated it — rehash, or the next sync reads our
+      // own append as a fresh bodyChanged (public issue #1503).
+      incomingBodyHash = hashBody(updated);
+      persistedBodyLength = updated.length;
     } catch (err) {
       console.error('[ISASync] resume write-back failed:', err);
       // Continue with sync anyway — work.json mutation still helps the dashboard.
@@ -773,24 +906,26 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
   // Frontmatter is authoritative for sessionName. The session-names.json file
   // is keyed by the harness conversation UUID, which can span multiple Algorithm
   // runs / multiple ISAs; reading it here clobbered the ISA's own sessionName
-  // with the most-recent Haiku-derived prompt title. session-names.json remains
-  // in use by PromptProcessing for the Pulse tab title — just not here.
+  // with the most-recent Haiku-derived prompt title. work.json `sessionName`
+  // is the source for the session name. Board and tab read the same name through
+  // tab-setter's `resolveSessionRow` and `readCanonicalName`, so the tab label is a
+  // short form of the SAME name Pulse shows. session-names.json is now only the
+  // fallback the tab uses when no work.json row exists yet.
   //
   // Wave 1 (2026-05-23): fallback chain extended to derive a sessionName from
   // fm.task / fm.title when no explicit sessionName is present. Previously most
   // ISA sessions wrote `sessionName: null` to work.json because Algorithm
   // scaffolds rarely emit an explicit sessionName field; the dashboard then
   // showed bare slugs instead of human-readable titles.
-  const sessionName =
-    fm.sessionName ||
-    existing.sessionName ||
-    fm.task ||
-    fm.title ||
-    '';
+  // 2026-07-20: H1 fallback added. Quick ISAs often carry neither task: nor
+  // title: frontmatter; without this, rows ship nameless and the dashboard
+  // falls back to slugs (or worse — it used to leak the intent snippet).
+  const sessionName = isaSessionName(fm, existing.sessionName, content);
+  // Only a name someone wrote for the ISA may become a session's name. Without one the row's
+  // name falls back to `task:`, a sentence, which read cut off on every surface and replaced
+  // the session's own better name (2026-11-21, ISA F12 ISC-87).
+  const nameAuthored = !!String(fm.name || fm.sessionName || '').trim();
 
-  // Build phaseHistory via shared appendPhase utility (dual-source aware)
-  const phaseHistory: PhaseEntry[] = existing.phaseHistory || [];
-  appendPhase(phaseHistory, newPhase, 'isa');
 
   // Parse criteria from ISA content if available, with createdInPhase tracking
   const currentPhaseUpper = newPhase.toUpperCase();
@@ -801,11 +936,10 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
     criteriaParseWarning = diagnoseCriteria(content);
 
     // Loud-fail: non-empty ISA with no parseable criteria is a bug signal.
-    // Per feedback_loud_fail_env_token_lookup: critical lookups must emit
-    // stderr on miss; never silently no-op. Same principle here.
+    // Emit a diagnostic on a missing lookup so it can be investigated.
     if (criteriaParseWarning) {
       const reason = {
-        'missing-section': 'no `## ISC Criteria` / `## Criteria` / `## IDEAL STATE CRITERIA` heading found',
+        'missing-section': 'no `## Criteria` / `## ISC Criteria` / `## Claims` (legacy) / `## IDEAL STATE CRITERIA` heading found',
         'empty-section':   'criteria heading present but no `- [ ]` / `- [x]` lines inside it',
         'all-dropped':     'checkbox lines present but all failed to parse (regex miss — investigate line format)',
       }[criteriaParseWarning];
@@ -851,17 +985,25 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
             `frontmatter=${fmDone}/${fmTotal} body=${bodyDone}/${bodyTotal} ` +
             `isa=${relativeIsa}: frontmatter and body disagree — one is stale`,
           );
+          // console.error from a hook has no captor — give the warning a real
+          // sink so the disagreement is inspectable. (public issue #1839,
+          // @jacobo-ortiz)
+          try {
+            mkdirSync(lifeosPath('MEMORY', 'OBSERVABILITY'), { recursive: true });
+            appendFileSync(
+              lifeosPath('MEMORY', 'OBSERVABILITY', 'isa-progress-mismatch.jsonl'),
+              JSON.stringify({
+                ts: new Date().toISOString(), slug: fm.slug, isa: relativeIsa,
+                frontmatter: `${fmDone}/${fmTotal}`, body: `${bodyDone}/${bodyTotal}`,
+              }) + '\n',
+            );
+          } catch { /* logging must never break the sync */ }
         }
       }
     }
   } else {
     criteria = existing.criteria || [];
     criteriaParseWarning = existing.criteriaParseWarning ?? null;
-  }
-
-  // Update criteriaCount on current phase entry
-  if (phaseHistory.length > 0) {
-    phaseHistory[phaseHistory.length - 1].criteriaCount = criteria.length;
   }
 
   // Parse capabilities from ISA content
@@ -871,32 +1013,10 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
 
   // Get agents from subagent-events.jsonl for this session
   const resolvedSessionId = sessionId || existing.sessionUUID;
-  const agents: AgentEntry[] = resolvedSessionId
-    ? getSessionAgents(resolvedSessionId)
-    : (existing.agents || []);
-
-  // Update agentCount on current phase entry
-  if (phaseHistory.length > 0) {
-    phaseHistory[phaseHistory.length - 1].agentCount = agents.length;
-  }
-
-  // Track mode transitions: ISASync always means 'algorithm' mode
-  const existingModeHistory: ModeTransition[] = existing.modeHistory || [];
-  const existingCurrentMode: string = existing.currentMode || '';
-  const newCurrentMode: 'minimal' | 'native' | 'algorithm' = 'algorithm';
-
-  if (existingCurrentMode !== newCurrentMode) {
-    // Close previous mode entry if open
-    if (existingModeHistory.length > 0) {
-      const last = existingModeHistory[existingModeHistory.length - 1];
-      if (!last.endedAt) last.endedAt = Date.now();
-    }
-    // Push new mode transition
-    existingModeHistory.push({ mode: newCurrentMode, startedAt: Date.now() });
-  } else if (existingModeHistory.length === 0) {
-    // First time — initialize with algorithm
-    existingModeHistory.push({ mode: newCurrentMode, startedAt: Date.now() });
-  }
+  // getSessionAgents reads only the tail of the subagent log, so an empty read means the
+  // session's agents scrolled out, never that the row has none: the stored list stays.
+  const liveAgents: AgentEntry[] = resolvedSessionId ? getSessionAgents(resolvedSessionId) : [];
+  const agents: AgentEntry[] = liveAgents.length > 0 ? liveAgents : (existing.agents || []);
 
   // Intent snippet — UI fallback when no criteria render on the current phase.
   const intent = content ? extractIntentSnippet(content) : (existing.intent || '');
@@ -905,34 +1025,58 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
   // Algorithm ISAs use `title:` not `task:`; keep backward compat.
   const taskValue = fm.task || fm.title || existing.task || '';
 
-  registry.sessions[fm.slug] = {
+  // Progress is always X/Y for the registry, counted from the checkboxes (IsaClaims
+  // claimsProgress) whenever the content is here: a hand-kept `progress:` never beats them
+  // (2026-11-17: ISAReconcile synced raw frontmatter, so a stale fraction won here, the bug
+  // WorkReconcile's reconciledProgress already fixed). Without content, or with no criterion
+  // parsed, a frontmatter fraction stands; a non-fraction (`progress: true`) never leaks
+  // through as 0/0 (2026-07-14 agents-dashboard review) but falls to the criteria count.
+  const counted = content ? claimsProgressText(content) : null;
+  const listCount = `${criteria.filter((c) => c.status === 'completed').length}/${criteria.length}`;
+  invariant(counted === null || counted === listCount, `registry progress ${counted} and its criteria list ${listCount} must be one count (${fm.slug})`);
+  const progressValue = counted
+    ?? (/^\d+\s*\/\s*\d+$/.test(String(fm.progress || '')) ? String(fm.progress).replace(/\s+/g, '') : listCount);
+
+  // Resolved run state, denormalized onto the row so the bash status line is a
+  // pure `jq` read with zero duplicated derivation. Pulse re-derives instead of
+  // reading this — it has the live tool stream and can be more precise — but
+  // both go through `deriveAscent`, so they always agree on the bracket.
+  // Computed by `applyAscent` below, from the row's own phase + progress.
+  const row: Record<string, any> = {
     isa: relativeIsa,
     task: taskValue,
     sessionName: sessionName || undefined,
     sessionUUID: sessionId || existing.sessionUUID || undefined,
+    // The session that first wrote this row; only it is named by a WORK ISA
+    // (tab-setter resolveSessionRow). A row from before the field takes the
+    // session it was bound to before this sync. A row re-created for an ISA
+    // scaffolded days ago (its old row went when the work closed) has no creator
+    // left to name, so the session that reopened it keeps its own name
+    createdBy: existing.createdBy || existing.sessionUUID || (isaScaffoldedRecently(relativeIsa, Date.now()) ? sessionId : REOPENED_CREATOR) || undefined,
+    nameAuthored,
+    // The name this row stopped giving its creator, once that session moved to other work
+    // (identity ISA F16). Kept across syncs only while it is still this row's name: an ISA given a
+    // new `name:` names its creator again, and the mark goes with the old name.
+    nameReleased: existing.nameReleased && existing.nameReleased === sessionName ? existing.nameReleased : undefined,
     phase: newPhase,
-    progress: fm.progress || '0/0',
-    effort: effortToCanonicalELevel(fm.effort),
-    mode: fm.mode || 'interactive',
+    progress: progressValue,
     started: fm.started || timestamp,
     updatedAt: timestamp,
     criteria,
-    phaseHistory,
-    currentMode: newCurrentMode,
-    modeHistory: existingModeHistory,
     ratings: existing.ratings || [],
-    minimalCount: existing.minimalCount || 0,
     capabilities: capabilities.length > 0 ? capabilities : undefined,
     agents: agents.length > 0 ? agents : undefined,
     intent: intent || undefined,
     criteriaParseWarning: criteriaParseWarning || undefined,
     ...(fm.iteration ? { iteration: parseInt(fm.iteration) || 1 } : {}),
     // v6.9.0: body diff gate for Resume After Complete (B2).
-    ...(incomingBodyHash ? { bodyHash: incomingBodyHash, lastBodySize: content ? content.length : 0 } : {}),
+    ...(incomingBodyHash ? { bodyHash: incomingBodyHash, lastBodySize: persistedBodyLength } : {}),
     ...(fm.resumed_at ? { resumedAt: fm.resumed_at } : {}),
     ...(fm.resumed_from_phase ? { resumedFromPhase: fm.resumed_from_phase } : {}),
     ...(fm.frozen ? { frozen: true } : {}),
   };
+  applyAscent(row);
+  registry.sessions[fm.slug] = row;
 
   // Cleanup against unbounded growth. Thresholds are read against the newer of
   // `lastToolActivity` and `updatedAt` so idle tabs (no tool calls) eventually
@@ -981,37 +1125,9 @@ export function syncToWorkJson(fm: Record<string, string>, isaPath: string, cont
     }
   }
 
-  // UUID-collision detection — surface when multiple ISA-mode rows share one
-  // sessionUUID. ISA-mode = mode !== 'native' && mode !== 'starting'. Native
-  // and starting rows legitimately share the harness UUID with their ISA
-  // counterpart, so they are excluded. Native sessions themselves use the
-  // deterministic slug `native-${UUID}` and cannot collide.
-  // Best-effort observability — failure here MUST NOT break the sync.
-  try {
-    const uuidSlugs = new Map<string, string[]>();
-    for (const [slug, session] of Object.entries(registry.sessions) as [string, any][]) {
-      if (!session.sessionUUID) continue;
-      if (session.mode === 'native' || session.mode === 'starting') continue;
-      const slugs = uuidSlugs.get(session.sessionUUID) || [];
-      slugs.push(slug);
-      uuidSlugs.set(session.sessionUUID, slugs);
-    }
-
-    const collisionGroups = Array.from(uuidSlugs.entries()).filter(([, slugs]) => slugs.length >= 2);
-    if (collisionGroups.length > 0) {
-      const observabilityDir = join(paiPath('MEMORY'), 'OBSERVABILITY');
-      mkdirSync(observabilityDir, { recursive: true });
-      for (const [uuid, slugs] of collisionGroups) {
-        console.error('[work-anomaly] UUID collision', uuid, '→', slugs.join(', '));
-        appendFileSync(join(observabilityDir, 'work-anomalies.jsonl'), JSON.stringify({
-          ts: new Date().toISOString(),
-          kind: 'uuid-collision',
-          uuid,
-          slugs,
-        }) + '\n');
-      }
-    }
-  } catch { /* silent — observability must not break sync */ }
+  // The per-UUID "collision" detector that lived here logged the supported
+  // several-ISAs-per-session state on every sync, flooding its log. It
+  // is replaced by the write-time slug-contention check above (#1948, @pybe).
 
   writeRegistry(registry);
 }
@@ -1033,13 +1149,29 @@ const BUMP_DEBOUNCE_MS = 30 * 1000;
  * Map a filesystem path to the work-session slug that owns it, or null if the
  * path doesn't live under any session's work dir.
  */
-export function slugFromPath(filePath: string): string | null {
+export function slugFromPath(filePath: string, pathsOrIndex: PlatformPath | number = nativePath): string | null {
   if (!filePath) return null;
-  const workDir = paiPath('MEMORY', 'WORK') + '/';
-  if (!filePath.startsWith(workDir)) return null;
-  const rest = filePath.slice(workDir.length);
-  const slug = rest.split('/')[0];
-  return slug || null;
+  // Array.map also passes an index when it calls slugFromPath directly.
+  const paths = typeof pathsOrIndex === 'number' ? nativePath : pathsOrIndex;
+  const workDir = lifeosPath('MEMORY', 'WORK');
+  let key = rootRelativeKey(workDir, filePath, paths);
+  if (key === null) {
+    try {
+      const realWorkDir = realpathSync(workDir);
+      let ancestor = resolve(filePath);
+      const tail: string[] = [];
+      while (!existsSync(ancestor)) {
+        const parent = dirname(ancestor);
+        if (parent === ancestor) return null;
+        tail.unshift(basename(ancestor));
+        ancestor = parent;
+      }
+      key = rootRelativeKey(realWorkDir, join(realpathSync(ancestor), ...tail), paths);
+    } catch {
+      return null;
+    }
+  }
+  return key?.split('/')[0] || null;
 }
 
 export function bumpLastToolActivity(filePath: string): boolean {
@@ -1084,7 +1216,7 @@ export function bumpLastToolActivityBySlug(slug: string, sessionUUID?: string): 
       session.sessionUUID = sessionUUID;
       for (const [otherSlug, other] of Object.entries(registry.sessions) as [string, any][]) {
         if (otherSlug === slug) continue;
-        if (other.sessionUUID === sessionUUID && (other.mode === 'starting' || other.mode === 'native')) {
+        if (other.sessionUUID === sessionUUID && (other.phase === 'starting' || other.phase === 'native')) {
           delete registry.sessions[otherSlug];
         }
       }
@@ -1097,12 +1229,171 @@ export function bumpLastToolActivityBySlug(slug: string, sessionUUID?: string): 
   }
 }
 
+/**
+ * Refresh the body-hash on an ISA row by slug. Reads the artifact, hashes the
+ * post-frontmatter body, and writes it to work.json (public PR #2130, @pai-scaffolde).
+ * Returns true if the hash was updated.
+ */
+export function refreshBodyHashBySlug(slug: string): boolean {
+  if (!slug) return false;
+  try {
+    const registry = readRegistry();
+    const session = registry.sessions[slug];
+    if (!session) return false;
+
+    // Find the ISA for this slug
+    const isaPath = findArtifactPath(slug);
+    if (!isaPath || !existsSync(isaPath)) return false;
+
+    const content = readFileSync(isaPath, 'utf-8');
+    const newHash = hashBody(content);
+
+    if (session.bodyHash === newHash) return false; // no write on an unchanged body
+    session.bodyHash = newHash;
+    writeRegistry(registry);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Bump `lastToolActivity` on the session row owned by this harness UUID.
+ * ISASync updates this heartbeat on file events so tracked runs stay visible
+ * on the active board while work continues between ISA edits.
+ * Debounced via the row's own timestamp; prefers the tracked row when a
+ * UUID owns both a tracked row and a placeholder.
+ */
+/**
+ * The row a session is bound to: of the rows carrying its harness UUID, an ISA row
+ * over a placeholder, then the one it last worked in (`lastToolActivity`, else
+ * `started`). Never `updatedAt`: renames, ISA syncs and monitoring move it on rows
+ * the session is not working in. Use the same binding for the workspace and tab. Pure.
+ */
+export function boundRowSlug(sessions: Record<string, any>, sessionUUID: string): string | null {
+  let best: string | null = null;
+  let bestRank: [number, number] = [-1, -1];
+  for (const [slug, s] of Object.entries(sessions)) {
+    if (!sessionUUID || s?.sessionUUID !== sessionUUID) continue;
+    const t = Date.parse(s.lastToolActivity || s.started || '') || 0;
+    const rank: [number, number] = [s.isa ? 1 : 0, t];
+    if (rank[0] > bestRank[0] || (rank[0] === bestRank[0] && rank[1] > bestRank[1])) { best = slug; bestRank = rank; }
+  }
+  return best;
+}
+
+/** The row the per-tool heartbeat bumps: the bound row, or none once it is complete,
+ *  so a finished ISA never reads as active again. Pure. */
+export function heartbeatSlug(sessions: Record<string, any>, sessionUUID: string): string | null {
+  const slug = boundRowSlug(sessions, sessionUUID);
+  return slug && sessions[slug]?.phase !== 'complete' ? slug : null;
+}
+
+export function bumpLastToolActivityByUUID(sessionUUID: string): boolean {
+  if (!sessionUUID) return false;
+  try {
+    const registry = readRegistry();
+    const slug = heartbeatSlug(registry.sessions, sessionUUID);
+    if (!slug) return false;
+    const target: any = registry.sessions[slug];
+
+    const current = target.lastToolActivity;
+    if (current && Date.now() - new Date(current).getTime() < BUMP_DEBOUNCE_MS) return false;
+
+    target.lastToolActivity = new Date().toISOString();
+    writeRegistry(registry);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Update sessionName in work.json for a NATIVE session by UUID.
- *  Called by SessionAutoName when the Haiku-derived label upgrades the fallback.
+ *  Called from session-identity.ts (PromptProcessing's naming step) when the model-derived label upgrades the fallback.
  *  ISA-owned sessions are skipped — their sessionName comes from frontmatter,
  *  not from the per-prompt autonamer (which would cross-pollinate across the
  *  multiple ISAs that can share one conversation UUID). */
+/** Keep long ISA task descriptions readable as session titles in the status line.
+ *  Use the first line, then the first sentence or dash clause, and trim at a word
+ *  boundary within the length limit. */
+export const SESSION_NAME_MAX = 80;
+export function clampSessionName(raw: string | null | undefined): string {
+  let name = (raw || '').split('\n')[0].trim();
+  if (name.length <= SESSION_NAME_MAX) return name;
+  const clause = name.split(/(?<=[.!?])\s|\s[—–]\s/)[0].trim();
+  if (clause && clause.length <= SESSION_NAME_MAX) return clause;
+  name = name.slice(0, SESSION_NAME_MAX);
+  return name.replace(/\s+\S*$/, '').trim() || name;
+}
+
+/** The `createdBy` of a row re-created for an ISA no live session scaffolded. Never a session id. */
+export const REOPENED_CREATOR = 'reopened';
+
+/** True when a WORK ISA's slug date is within two days of `now` (three, so any time zone's
+ *  "two days ago" passes), or its path carries no date to judge by. Pure. */
+export function isaScaffoldedRecently(isaPath: string, now: number): boolean {
+  const m = /MEMORY\/WORK\/(\d{4})(\d{2})(\d{2})[^/]*\//.exec(isaPath || '');
+  if (!m) return true;
+  const day = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isFinite(day) && Math.abs(now - day) <= 3 * 86_400_000;
+}
+
+/**
+ * The session a WORK ISA named has moved to other work: its row stops naming it, so the
+ * session's own name stands on every surface (identity ISA F16). The mark holds the name it
+ * released; an ISA later given a new `name:` names its creator again. `expectedName` is the
+ * name the recheck judged: a row that carries another name by now (a new ISA, an edited
+ * `name:`) is left alone. True when the row was marked.
+ */
+export function releaseIsaSessionName(sessionUUID: string, expectedName: string): boolean {
+  invariant(typeof sessionUUID === 'string' && sessionUUID.length > 0, 'releasing an ISA name needs a session id');
+  invariant(typeof expectedName === 'string' && expectedName.trim().length > 0, 'releasing an ISA name needs the name being released');
+  try {
+    const registry = readRegistry();
+    const slug = boundRowSlug(registry.sessions, sessionUUID);
+    const row = slug ? registry.sessions[slug] : null;
+    // A row already released was let go by another check: this one has nothing to release, and
+    // must never take that release back.
+    if (!row?.isa || row.sessionName !== expectedName || row.nameReleased === expectedName) return false;
+    row.nameReleased = expectedName;
+    writeRegistry(registry);
+    return true;
+  } catch (err) {
+    console.error(`[isa-utils] ISA name release failed: ${err}`);
+    return false;
+  }
+}
+
+/** Take a release back: the rename it was made for did not land, or the session took the ISA's
+ *  name again and the ISA names it once more. Only a mark for `name` is cleared. */
+export function restoreIsaSessionName(sessionUUID: string, name: string): void {
+  invariant(typeof sessionUUID === 'string' && sessionUUID.length > 0, 'restoring an ISA name needs a session id');
+  try {
+    const registry = readRegistry();
+    const slug = boundRowSlug(registry.sessions, sessionUUID);
+    const row = slug ? registry.sessions[slug] : null;
+    // Only the session the ISA names may take the release back: another session working on the
+    // same ISA carries the ISA's name as an ordinary name, and its checks leave the mark alone.
+    if (!row || (row.createdBy || row.sessionUUID) !== sessionUUID) return;
+    // Any casing: a name taken again comes back title-cased, the ISA's own may not be.
+    if (typeof row.nameReleased !== 'string' || row.nameReleased.trim().toLowerCase() !== String(name).trim().toLowerCase()) return;
+    delete row.nameReleased;
+    writeRegistry(registry);
+  } catch (err) {
+    console.error(`[isa-utils] ISA name restore failed: ${err}`);
+  }
+}
+
+/** An ISA's session name: its own `name:` first (ISA 20260911-session-identity-unify
+ * F6), then the legacy `sessionName:`, the row's stored name, the task, the title and
+ * the H1. `task:` is a description, so a name taken from it often ends mid-phrase. Pure. */
+export function isaSessionName(fm: Record<string, string>, existingName?: string, content?: string): string {
+  const h1Title = content ? (content.match(/^#\s+(.+)$/m)?.[1]?.trim() || '') : '';
+  return clampSessionName(fm.name || fm.sessionName || existingName || fm.task || fm.title || h1Title || '');
+}
+
 export function updateSessionNameInWorkJson(sessionUUID: string, sessionName: string): void {
+  sessionName = clampSessionName(sessionName);
   try {
     const registry = readRegistry();
     let bestSlug: string | null = null;
@@ -1111,7 +1402,7 @@ export function updateSessionNameInWorkJson(sessionUUID: string, sessionName: st
       if (session.sessionUUID !== sessionUUID) continue;
       if (session.phase === 'complete') continue;
       // Native/starting only — never overwrite an ISA session's sessionName.
-      if (session.mode !== 'native' && session.mode !== 'starting') continue;
+      if (session.phase !== 'native' && session.phase !== 'starting') continue;
       const t = new Date(session.updatedAt || session.started || 0).getTime();
       if (t > bestTime) { bestTime = t; bestSlug = slug; }
     }
@@ -1131,26 +1422,33 @@ export function updateSessionNameInWorkJson(sessionUUID: string, sessionName: st
  * For algorithm mode: phase='starting', replaced by ISASync when ISA.md is written.
  *
  * On subsequent prompts, only updates `updatedAt` to keep the session "alive".
- * Tracks mode transitions via currentMode and modeHistory.
+ * 2026-07-14 deep strip: placeholder rows are phase-only — the retired
+ * mode/currentMode/modeHistory markers are no longer written; `phase:
+ * 'native'|'starting'` IS the marker, and tracked rows are identified by the
+ * `isa` pointer everywhere. The legacy `currentMode` param is accepted and
+ * ignored so callers didn't need a lockstep change.
  */
-export function upsertSession(sessionUUID: string, sessionName: string, task: string, mode: 'native' | 'starting' = 'native', currentMode?: 'minimal' | 'native' | 'algorithm'): void {
+// Harness-injected turns (a subagent hand-back, a task notification) are not the principal's task: a row created
+// on one would show the injected text as its title (public issue #3195).
+const HARNESS_TASK_RE = /^\s*(?:\[Subagent hand-back\]|<task-notification>|<system-reminder>)/i;
+
+export function upsertSession(sessionUUID: string, sessionName: string, task: string, mode: 'native' | 'starting' = 'native', _currentMode?: 'minimal' | 'native' | 'algorithm'): void {
   try {
+    if (HARNESS_TASK_RE.test(task)) task = '';
     const registry = readRegistry();
     const timestamp = new Date().toISOString();
 
-    // Derive currentMode from the legacy mode param if not explicitly provided
-    const resolvedMode: 'minimal' | 'native' | 'algorithm' = currentMode || (mode === 'starting' ? 'algorithm' : 'native');
-
     // Check if this UUID already has ANY non-complete entry. ISA sessions
-    // (mode='normal'/'interactive') are authoritative — if one exists, just
-    // bump updatedAt on it and bail so PromptProcessing doesn't create a
-    // duplicate native row that splits tool-activity bumps.
+    // are authoritative — if one exists, bail so PromptProcessing doesn't
+    // create a duplicate native row that splits tool-activity bumps.
+    // Placeholder rows are recognized by phase (legacy rows may also carry
+    // the old mode field; phase is present on both generations).
     let existingSlug: string | null = null;
     let existingISASlug: string | null = null;
     for (const [slug, session] of Object.entries(registry.sessions) as [string, any][]) {
       if (session.sessionUUID !== sessionUUID) continue;
       if (session.phase === 'complete') continue;
-      if (session.mode === 'native' || session.mode === 'starting') {
+      if (session.phase === 'native' || session.phase === 'starting') {
         existingSlug = slug;
       } else {
         existingISASlug = slug;
@@ -1168,38 +1466,15 @@ export function upsertSession(sessionUUID: string, sessionName: string, task: st
 
     if (existingSlug) {
       const session = registry.sessions[existingSlug];
-      // Session exists — bump updatedAt
+      // Debounced bump (2026-07-15 efficiency pass): per-prompt updatedAt
+      // writes were a large share of all work-events volume.
+      // A bare aliveness bump within the debounce window carries no new
+      // information — skip the write entirely. Name upgrades always land.
+      const nameChanged = !!sessionName && session.sessionName !== sessionName;
+      const updMs = new Date(session.updatedAt || 0).getTime();
+      if (!nameChanged && Date.now() - updMs < BUMP_DEBOUNCE_MS) return;
       session.updatedAt = timestamp;
       if (sessionName) session.sessionName = sessionName;
-
-      // Track mode transition if mode changed.
-      // 2026-05-24 (realtime-phase-tracking): one-way upgrade for `algorithm`.
-      // When TheRouter's classifier already declared this session as
-      // currentMode='algorithm', PromptProcessing's local `isNativeMode` regex
-      // must NOT silently downgrade it back to 'native' a tick later. The
-      // classifier is authoritative; this guard preserves its decision.
-      // 2026-07-01: the LEGITIMATE algorithm→native downgrade is recorded by
-      // TheRouter (the authoritative classifier) via markSessionNative() —
-      // this guard only blocks PromptProcessing's WEAK regex, never the classifier.
-      const prevMode = session.currentMode || (session.mode === 'starting' ? 'algorithm' : 'native');
-      const isDowngradeFromAlgorithm = prevMode === 'algorithm' && resolvedMode === 'native';
-      if (prevMode !== resolvedMode && !isDowngradeFromAlgorithm) {
-        const modeHistory: ModeTransition[] = session.modeHistory || [];
-        // Close previous mode entry
-        if (modeHistory.length > 0) {
-          const last = modeHistory[modeHistory.length - 1];
-          if (!last.endedAt) last.endedAt = Date.now();
-        }
-        modeHistory.push({ mode: resolvedMode, startedAt: Date.now() });
-        session.modeHistory = modeHistory;
-        session.currentMode = resolvedMode;
-      } else if (!session.currentMode) {
-        // Initialize currentMode if missing
-        session.currentMode = resolvedMode;
-        if (!session.modeHistory || session.modeHistory.length === 0) {
-          session.modeHistory = [{ mode: resolvedMode, startedAt: Date.now() }];
-        }
-      }
     } else {
       // New session — create lightweight entry.
       // Native mode uses a deterministic slug (`native-${sessionUUID}`) so a
@@ -1217,11 +1492,7 @@ export function upsertSession(sessionUUID: string, sessionName: string, task: st
         const now = new Date();
         const pad = (n: number) => n.toString().padStart(2, '0');
         const datePrefix = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}00`;
-        const taskSlug = (task || sessionName || 'session')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '')
-          .slice(0, 40);
+        const taskSlug = uniKey(task || sessionName || 'session', { max: 40, fallback: '' }); // non-Latin tasks keep a hash so same-minute sessions get distinct rows
         slug = `${datePrefix}_${taskSlug}`;
       }
 
@@ -1231,14 +1502,9 @@ export function upsertSession(sessionUUID: string, sessionName: string, task: st
         sessionUUID: sessionUUID,
         phase: mode === 'native' ? 'native' : 'starting',
         progress: '0/0',
-        effort: mode === 'native' ? '' : 'E1',
-        mode: mode,
         started: timestamp,
         updatedAt: timestamp,
-        currentMode: resolvedMode,
-        modeHistory: [{ mode: resolvedMode, startedAt: Date.now() }],
         ratings: [],
-        minimalCount: 0,
       };
     }
 
@@ -1249,159 +1515,10 @@ export function upsertSession(sessionUUID: string, sessionName: string, task: st
 /** @deprecated Use upsertSession instead */
 export const upsertNativeSession = upsertSession;
 
-/**
- * Mark a session as algorithm-starting in work.json. Called by
- * TheRouter.hook.ts the instant the classifier emits MODE=ALGORITHM, so
- * the Pulse dashboard shows the session as an algorithm session BEFORE the
- * model receives the prompt — no "phase: native" wrong-display window.
- *
- * Behavior:
- *   - If a row exists for this UUID:
- *       - currentMode='algorithm' AND not phase='complete' → no-op (idempotent)
- *       - otherwise: upgrade currentMode→'algorithm', mode→'starting',
- *         and phase→'starting' (only when phase was 'native' — never stomps
- *         a real algorithm phase like 'observe' from a resumed session)
- *   - If no row exists: create a fresh `${datePrefix}_starting-${prefix}` slug
- *     with currentMode='algorithm', mode='starting', phase='starting'
- *
- * Side-effect: writes work.json atomically via writeRegistry.
- * Best-effort: failures must not break the TheRouter classification path.
- */
-/**
- * Authoritatively record a session switching BACK to native (algorithm→native),
- * updating `currentMode` + pushing a `modeHistory` transition so the Pulse
- * Agents/Lattice dashboard re-lanes the session to the native view and the
- * ModeTimeline shows the switch. Called by TheRouter (the authoritative
- * classifier) on NATIVE turns.
- *
- * This is the DOWNGRADE path that `upsertSession` deliberately refuses: that
- * guard exists to stop PromptProcessing's WEAK 8-verb regex from clobbering the
- * classifier's decision a tick later. TheRouter's classifier is authoritative,
- * so it IS allowed to record the return to native. `currentMode` is what every
- * dashboard `inferMode`/`resolveMode` reads FIRST, so this alone re-categorizes
- * the session without touching `phase`/`mode` — safe to resume the algorithm later
- * (markAlgorithmStarting re-upgrades). Idempotent; failure-silent.
- */
-export function markSessionNative(sessionUUID: string): void {
-  if (!sessionUUID) return;
-  try {
-    const registry = readRegistry();
-    // Deterministic targeting: the MOST-RECENT non-complete row for this uuid.
-    // Usually there is exactly one (upsertSession dedupes per uuid); on the rare
-    // "finished-but-unmarked ISA + fresh row" edge, most-recent picks the live one
-    // so we never flicker the wrong dashboard lane. No matching row → no-op (never
-    // create a row for a pure-native session that never entered work tracking).
-    let targetSlug: string | null = null;
-    let bestT = -1;
-    for (const [slug, session] of Object.entries(registry.sessions) as [string, any][]) {
-      if (session.sessionUUID !== sessionUUID) continue;
-      if (session.phase === 'complete') continue;
-      const t = new Date(session.updatedAt || session.started || 0).getTime();
-      if (t >= bestT) { bestT = t; targetSlug = slug; }
-    }
-    if (!targetSlug) return;
-    const session = registry.sessions[targetSlug];
-    if (session.currentMode === 'native') return; // idempotent — already native
-    const modeHistory: ModeTransition[] = session.modeHistory || [];
-    const last = modeHistory.length ? modeHistory[modeHistory.length - 1] : null;
-    if (last && !last.endedAt) last.endedAt = Date.now();
-    modeHistory.push({ mode: 'native', startedAt: Date.now() });
-    // Cap growth on a long oscillating session — the timeline only needs recent history.
-    session.modeHistory = modeHistory.length > 50 ? modeHistory.slice(-50) : modeHistory;
-    session.currentMode = 'native';
-    session.updatedAt = new Date().toISOString();
-    writeRegistry(registry);
-  } catch { /* silent — dashboard mode is best-effort */ }
-}
-
-export function markAlgorithmStarting(sessionUUID: string, taskHint: string, tier?: number): void {
-  if (!sessionUUID) return;
-  // Resolved tier ("E1".."E5") persisted onto the row so the Pulse Agents/Lattice
-  // page shows the correct tier the instant TheRouter classifies — before any
-  // ISA exists. Undefined tier leaves the existing effort untouched.
-  const effortStr = (typeof tier === 'number' && tier >= 1 && tier <= 5) ? `E${tier}` : undefined;
-  try {
-    const registry = readRegistry();
-    const timestamp = new Date().toISOString();
-
-    // Look for any non-complete row owning this UUID.
-    let targetSlug: string | null = null;
-    for (const [slug, session] of Object.entries(registry.sessions) as [string, any][]) {
-      if (session.sessionUUID !== sessionUUID) continue;
-      if (session.phase === 'complete') continue;
-      targetSlug = slug;
-      break;
-    }
-
-    if (targetSlug) {
-      const session = registry.sessions[targetSlug];
-      const alreadyAlgorithm = session.currentMode === 'algorithm';
-      const phaseIsNative = (session.phase || '').toLowerCase() === 'native';
-
-      // Idempotent: already algorithm AND not native-placeholder → just bump.
-      if (alreadyAlgorithm && !phaseIsNative) {
-        if (effortStr) session.effort = effortStr;
-        session.updatedAt = timestamp;
-        writeRegistry(registry);
-        return;
-      }
-
-      // Upgrade in place — preserve sessionUUID and slug; only flip mode/phase.
-      const modeHistory: ModeTransition[] = session.modeHistory || [];
-      if (modeHistory.length > 0) {
-        const last = modeHistory[modeHistory.length - 1];
-        if (!last.endedAt && last.mode !== 'algorithm') last.endedAt = Date.now();
-      }
-      if (!alreadyAlgorithm) {
-        modeHistory.push({ mode: 'algorithm', startedAt: Date.now() });
-        session.modeHistory = modeHistory;
-      }
-      session.currentMode = 'algorithm';
-      if (effortStr) session.effort = effortStr;
-      // Only flip the surface phase when it was the native placeholder.
-      // Real algorithm phases (observe/think/plan/build/execute/verify/learn/complete)
-      // are owned by ISASync / AlgoPhase and must not be stomped here.
-      if (phaseIsNative) {
-        session.phase = 'starting';
-        session.mode = 'starting';
-      }
-      session.updatedAt = timestamp;
-      writeRegistry(registry);
-      return;
-    }
-
-    // No row exists yet — create a fresh starting row.
-    const now = new Date();
-    const pad = (n: number) => n.toString().padStart(2, '0');
-    const datePrefix = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
-    const taskSlug = (taskHint || 'starting')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 40) || 'starting';
-    const slug = `${datePrefix}_${taskSlug}`;
-
-    registry.sessions[slug] = {
-      task: taskHint || 'Starting...',
-      sessionUUID,
-      phase: 'starting',
-      progress: '0/0',
-      effort: effortStr || 'E1',
-      mode: 'starting',
-      started: timestamp,
-      updatedAt: timestamp,
-      currentMode: 'algorithm',
-      modeHistory: [{ mode: 'algorithm', startedAt: Date.now() }],
-      ratings: [],
-      minimalCount: 0,
-    };
-    writeRegistry(registry);
-  } catch {}
-}
 
 /**
  * Add a RatingPulse to a session in work.json. Called by PromptProcessing fast-path.
- * If sessionUUID matches an existing session, appends to its ratings array and increments minimalCount.
+ * If sessionUUID matches an existing session, appends to its ratings array.
  * If no session exists, writes to a __pulse_strip array for orphan ratings.
  * Designed to stay under 10ms — simple JSON read-modify-write.
  */
@@ -1415,12 +1532,6 @@ export function addRatingPulse(sessionUUID: string, pulse: RatingPulse): void {
       if (session.sessionUUID === sessionUUID) {
         if (!session.ratings) session.ratings = [];
         session.ratings.push(pulse);
-        session.minimalCount = (session.minimalCount || 0) + 1;
-        // Set currentMode to 'minimal' if first interaction was a rating
-        if (!session.currentMode) {
-          session.currentMode = 'minimal';
-          session.modeHistory = [{ mode: 'minimal' as const, startedAt: Date.now() }];
-        }
         found = true;
         break;
       }
@@ -1435,19 +1546,14 @@ export function addRatingPulse(sessionUUID: string, pulse: RatingPulse): void {
           sessionUUID: '__pulse_strip',
           phase: 'minimal',
           progress: '0/0',
-          effort: '',
-          mode: 'minimal',
           started: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-          currentMode: 'minimal' as const,
           ratings: [],
-          minimalCount: 0,
         };
       }
       const strip = registry.sessions['__pulse_strip'];
       if (!strip.ratings) strip.ratings = [];
       strip.ratings.push(pulse);
-      strip.minimalCount = (strip.minimalCount || 0) + 1;
       strip.updatedAt = new Date().toISOString();
       // Cap orphan ratings to prevent unbounded growth (keep last 50)
       if (strip.ratings.length > 50) strip.ratings = strip.ratings.slice(-50);
@@ -1455,4 +1561,34 @@ export function addRatingPulse(sessionUUID: string, pulse: RatingPulse): void {
 
     writeRegistry(registry);
   } catch {}
+}
+
+/**
+ * Identify an ISA file by name and path patterns.
+ * Shared utility for StopGates, ISAGate, ISAStaleWriteGuard, and ISASync.
+ *
+ * Matches:
+ * - `ISA.md` (exact, any location)
+ * - `<name>.isa.md` (e.g., `myapp.isa.md`, any location)
+ *
+ * Case-insensitive on the filename itself for robustness (some filesystems vary).
+ *
+ * @param filePath Full or relative file path to check
+ * @returns true if the path refers to an ISA file
+ */
+export function isIsaPath(filePath: string): boolean {
+  if (!filePath) return false;
+  const name = basename(filePath).toLowerCase();
+  return name === "isa.md" || name.endsWith(".isa.md");
+}
+
+/**
+ * Compute a deterministic SHA256 hash of file content for revision tracking.
+ * Used by obligation persistence to detect ISA changes.
+ *
+ * @param content File content as UTF-8 string
+ * @returns hex-encoded SHA256 hash
+ */
+export function isaRevision(content: string): string {
+  return createHash("sha256").update(content, "utf-8").digest("hex");
 }

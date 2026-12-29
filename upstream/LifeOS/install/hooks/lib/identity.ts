@@ -1,36 +1,48 @@
 /**
- * Central Identity Loader
- * Single source of truth for DA (Digital Assistant) and Principal identity
+ * @version 1.0.7.26
+ * Central Identity Loader — the one module hooks and tools import for DA
+ * (Digital Assistant) and Principal identity.
  *
- * Reads from frontmatter in:
- *   - LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md (canonical DA identity)
- *   - LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md  (canonical Principal identity)
+ * Read order (what the code below actually does): LIFEOS_CONFIG.toml FIRST for
+ * every field it carries, then the legacy chain for everything else and for
+ * installs with no config yet:
+ *   - settings.json daidentity/principal runtime mirror
+ *   - LIFEOS/USER/DIGITAL_ASSISTANT/DA_IDENTITY.md frontmatter
+ *   - LIFEOS/USER/PRINCIPAL/PRINCIPAL_IDENTITY.md frontmatter
  *
- * Falls back to settings.json daidentity/principal blocks for transition safety.
- * All hooks and tools should import from here.
+ * The CANONICAL config source is LIFEOS/USER/CONFIG/LIFEOS_CONFIG.toml (read
+ * via LIFEOS/TOOLS/LifeosConfig.ts); the settings.json mirror exists so hooks
+ * resolve identity without parsing markdown on every event.
  */
 
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { parse as parseYaml } from 'yaml';
-import { loadLifeosConfig } from '../../LIFEOS/TOOLS/LifeosConfig';
+import {
+  loadLifeosConfig,
+  type LifeosDa,
+  type LifeosPrincipal,
+} from '../../LIFEOS/TOOLS/LifeosConfig';
+import { homedir } from "node:os";
+import { getClaudeDir, lifeosPath } from "./paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
-const HOME = process.env.HOME!;
-const SETTINGS_PATH = join(HOME, '.claude/settings.json');
+// HOME ?? USERPROFILE: Windows defines only the latter (public issue #1694, @dissembler21-png)
+const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
+const SETTINGS_PATH = join(getClaudeDir(), 'settings.json');
 
 // Identity-file paths derive from LifeosConfig's userDir. On fresh installs where
 // LIFEOS_CONFIG.toml hasn't been created yet, fall back to the conventional
 // LIFEOS/USER/ location so identity loading still bootstraps. Lazy try/catch so
 // a malformed LifeosConfig never breaks identity bootstrap.
-function paiUserDir(): string {
+function lifeosUserDir(): string {
   try {
     return loadLifeosConfig().paths.userDir;
   } catch {
-    return join(HOME, '.claude/LIFEOS/USER');
+    return lifeosPath('USER');
   }
 }
-const DA_IDENTITY_PATH = join(paiUserDir(), 'DIGITAL_ASSISTANT/DA_IDENTITY.md');
-const PRINCIPAL_IDENTITY_PATH = join(paiUserDir(), 'PRINCIPAL/PRINCIPAL_IDENTITY.md');
+const DA_IDENTITY_PATH = join(lifeosUserDir(), 'DIGITAL_ASSISTANT/DA_IDENTITY.md');
+const PRINCIPAL_IDENTITY_PATH = join(lifeosUserDir(), 'PRINCIPAL/PRINCIPAL_IDENTITY.md');
 
 const DEFAULT_IDENTITY = {
   name: 'LifeOS',
@@ -46,12 +58,31 @@ const DEFAULT_PRINCIPAL = {
   timezone: 'UTC',
 };
 
+/**
+ * The identity values the shipped scaffold config carries verbatim
+ * (the shipped USER configuration template). They are
+ * non-empty, so an emptiness-only guard treats them as a real answer and a
+ * never-interviewed install resolves to a DA named "Aria" addressing a
+ * principal named "Your Name" — with nothing failing.
+ *
+ * Unconfirmed names in this set fall through to legacy settings. A confirmed
+ * name is accepted. A placeholder voice always falls back independently.
+ *
+ * public issue #1885, @MatiasBarboza
+ */
+export const SCAFFOLD_SENTINELS: ReadonlySet<string> = new Set([
+  'Your Name',              // [principal] name
+  'Aria',                   // [da] name
+  'EXAVITQu4vr4xnSDxMaL',   // [da.voices.main] voice_id (the shipped scaffold's placeholder, a premade voice: #3288)
+  '21m00Tcm4TlvDq8ikWAM',   // [da.voices.main] voice_id (the earlier scaffold placeholder, still in configs written before #3288)
+]);
+
+/** True when a config value is still the shipped scaffold placeholder. */
+export function isScaffoldSentinel(value: string | null | undefined): boolean {
+  return typeof value === 'string' && SCAFFOLD_SENTINELS.has(value.trim());
+}
+
 export interface VoiceProsody {
-  stability: number;
-  similarityBoost: number;
-  style: number;
-  speed: number;
-  useSpeakerBoost: boolean;
   volume?: number;
 }
 
@@ -140,14 +171,7 @@ function loadSettings(): Settings {
 
 function mapFrontmatterVoice(v: any): VoiceProsody | undefined {
   if (!v) return undefined;
-  return {
-    stability: v.stability ?? 0,
-    similarityBoost: v.similarity_boost ?? v.similarityBoost ?? 0,
-    style: v.style ?? 0,
-    speed: v.speed ?? 1,
-    useSpeakerBoost: v.use_speaker_boost ?? v.useSpeakerBoost ?? false,
-    volume: v.volume,
-  };
+  return { volume: v.volume };
 }
 
 function mapFrontmatterPersonality(traits: any, baseVoice: string | undefined): VoicePersonality | undefined {
@@ -171,10 +195,62 @@ function mapFrontmatterPersonality(traits: any, baseVoice: string | undefined): 
 
 /**
  * Get DA (Digital Assistant) identity.
- * Reads settings.daidentity first (canonical runtime read point),
- * falls back to DA_IDENTITY.md frontmatter (authoring source).
+ *
+ * LIFEOS_CONFIG.toml `[da]` wins for every field it carries. It is the typed
+ * loader, it is where setup tells the principal to name their DA, and
+ * LifeosConfig itself refuses to load without a non-empty `[da].name` — so it
+ * is the one source guaranteed to be both present and current.
+ *
+ * The settings.daidentity → DA_IDENTITY.md frontmatter → DEFAULT_IDENTITY chain
+ * below stays the fallback: it covers the fields config does not carry
+ * (personality traits, base voice), and an install that has no config yet
+ * resolves exactly as it did before.
+ *
+ * public PR #1781, @anikinsasha
  */
+let configWarned = false;
+/** A missing config file is a fresh install and stays quiet. A config that is
+ *  present but wrong (TOML syntax, missing [da].name, missing voice key) is
+ *  named once per process on stderr (public issue #2512, @drpaulobernardy). */
+function warnConfigInvalid(e: unknown): void {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (configWarned || /config file not found/i.test(msg)) return;
+  configWarned = true;
+  try { console.error(`[identity] LIFEOS_CONFIG.toml is present but unusable, falling back to legacy identity: ${msg.slice(0, 300)}`); } catch {}
+}
+
 export function getIdentity(): Identity {
+  const base = legacyIdentity();
+
+  let da: LifeosDa | undefined;
+  try {
+    da = loadLifeosConfig().da;
+  } catch (e) {
+    warnConfigInvalid(e); // no config yet stays quiet; a present-but-broken one is named once
+    return base; // legacy chain governs
+  }
+  if (!da?.name || (!da.confirmed && isScaffoldSentinel(da.name))) return base;
+
+  // The voice block is judged separately: a renamed DA can still be carrying the
+  // scaffold's public default voice_id, which is not this DA's voice.
+  const configured = da.voices?.main;
+  const main = configured && !isScaffoldSentinel(configured.voiceId) ? configured : undefined;
+  return {
+    ...base,
+    name: da.name,
+    fullName: da.fullName || da.name,
+    displayName: da.displayName || da.name,
+    color: da.color || base.color,
+    mainDAVoiceID: main?.voiceId || base.mainDAVoiceID,
+    voice: main ? { volume: main.volume } : base.voice,
+  };
+}
+
+/**
+ * The pre-config resolution chain: settings.daidentity (runtime read point),
+ * then DA_IDENTITY.md frontmatter (authoring source), then the placeholder.
+ */
+function legacyIdentity(): Identity {
   const settings = loadSettings();
   const daidentity = (settings.daidentity || {}) as any;
   const voices = daidentity.voices || {};
@@ -183,10 +259,14 @@ export function getIdentity(): Identity {
 
   if (daidentity.name || mainVoiceId) {
     const envDA = settings.env?.DA;
+    // A settings block with a voice but no name must still find the name in the
+    // authoring source before the placeholder (public issue #2512, @drpaulobernardy).
+    const fmName = daidentity.name ? undefined : loadDaFrontmatter().core?.name;
+    const nm = daidentity.name || fmName || envDA;
     return {
-      name: daidentity.name || envDA || DEFAULT_IDENTITY.name,
-      fullName: daidentity.fullName || daidentity.name || envDA || DEFAULT_IDENTITY.fullName,
-      displayName: daidentity.displayName || daidentity.name || envDA || DEFAULT_IDENTITY.displayName,
+      name: nm || DEFAULT_IDENTITY.name,
+      fullName: daidentity.fullName || nm || DEFAULT_IDENTITY.fullName,
+      displayName: daidentity.displayName || nm || DEFAULT_IDENTITY.displayName,
       mainDAVoiceID: mainVoiceId || DEFAULT_IDENTITY.mainDAVoiceID,
       color: daidentity.color || DEFAULT_IDENTITY.color,
       voice: voiceConfig as VoiceProsody | undefined,
@@ -212,9 +292,34 @@ export function getIdentity(): Identity {
 
 /**
  * Get Principal (human owner) identity.
- * Reads frontmatter from PRINCIPAL_IDENTITY.md first, falls back to settings.principal.
+ *
+ * Same contract as getIdentity(): LIFEOS_CONFIG.toml `[principal]` wins, and
+ * LifeosConfig requires a non-empty name and timezone there. The
+ * PRINCIPAL_IDENTITY.md frontmatter → settings.principal chain is the fallback.
+ *
+ * public PR #1781, @anikinsasha
  */
 export function getPrincipal(): Principal {
+  const base = legacyPrincipal();
+
+  let p: LifeosPrincipal | undefined;
+  try {
+    p = loadLifeosConfig().principal;
+  } catch (e) {
+    warnConfigInvalid(e);
+    return base; // legacy chain governs
+  }
+  if (!p?.name || (!p.confirmed && isScaffoldSentinel(p.name))) return base;
+
+  return {
+    name: p.name,
+    pronunciation: p.pronunciation || base.pronunciation,
+    timezone: p.timezone || base.timezone,
+  };
+}
+
+/** The pre-config chain: PRINCIPAL_IDENTITY.md frontmatter, then settings. */
+function legacyPrincipal(): Principal {
   const fm = loadPrincipalFrontmatter();
   const core = fm.core ?? {};
 
@@ -250,21 +355,6 @@ export function getDAName(): string {
   return getIdentity().name;
 }
 
-/**
- * Startup catchphrase. Reads settings.daidentity.startupCatchphrase first (canonical),
- * falls back to DA_IDENTITY.md frontmatter core.startup_catchphrase (authoring source).
- * Substitutes `{name}` with the DA name.
- */
-export function getStartupCatchphrase(): string {
-  const settings = loadSettings();
-  const fromSettings = (settings.daidentity as any)?.startupCatchphrase as string | undefined;
-  const fm = loadDaFrontmatter();
-  const fromFm = fm.core?.startup_catchphrase as string | undefined;
-  const name = getDAName();
-  const template = (fromSettings && fromSettings.trim()) || (fromFm && fromFm.trim()) || '{name} here, ready to go.';
-  return template.replace(/\{name\}/gi, name);
-}
-
 export function getPrincipalName(): string {
   return getPrincipal().name;
 }
@@ -283,42 +373,6 @@ export function getDefaultIdentity(): Identity {
 
 export function getDefaultPrincipal(): Principal {
   return { ...DEFAULT_PRINCIPAL };
-}
-
-/**
- * Algorithm voice — reads settings.daidentity.voices.algorithm first (canonical),
- * falls back to DA_IDENTITY.md frontmatter voice.algorithm (authoring source).
- */
-export function getAlgorithmVoice(): { voiceId: string; voiceName: string; stability: number; similarityBoost: number; style: number; speed: number; useSpeakerBoost: boolean; volume?: number } | null {
-  const settings = loadSettings();
-  const settingsAlgo = (settings.daidentity as any)?.voices?.algorithm;
-  if (settingsAlgo?.voiceId) {
-    return {
-      voiceId: settingsAlgo.voiceId,
-      voiceName: settingsAlgo.voiceName || 'Algorithm Voice',
-      stability: settingsAlgo.stability ?? 0.3,
-      similarityBoost: settingsAlgo.similarityBoost ?? 0.75,
-      style: settingsAlgo.style ?? 0.8,
-      speed: settingsAlgo.speed ?? 1.2,
-      useSpeakerBoost: settingsAlgo.useSpeakerBoost ?? true,
-      volume: settingsAlgo.volume,
-    };
-  }
-
-  // Fallback: DA_IDENTITY.md frontmatter (authoring source)
-  const fm = loadDaFrontmatter();
-  const algo = fm.voice?.algorithm;
-  if (!algo?.voice_id) return null;
-  return {
-    voiceId: algo.voice_id,
-    voiceName: algo.voice_name || 'Algorithm Voice',
-    stability: algo.stability ?? 0.3,
-    similarityBoost: algo.similarity_boost ?? 0.75,
-    style: algo.style ?? 0.8,
-    speed: algo.speed ?? 1.2,
-    useSpeakerBoost: algo.use_speaker_boost ?? true,
-    volume: algo.volume,
-  };
 }
 
 export function getVoiceProsody(): VoiceProsody | undefined {

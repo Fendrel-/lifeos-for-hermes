@@ -1,181 +1,185 @@
 "use client";
+// /health: an Overview rollup, then one tab per area: Sleep, Recovery, Activity, Mind, Labs, Supplements and Records
+// (Pulse ISA F61; ISC-833 for the drawn style). Overview is one card per area and a click opens its tab; each tab holds
+// that area's detail. The views are in HealthViews.tsx, HealthTabs.tsx and TrendBoard.tsx and take their data as
+// props; this page only reads /api/life/health, keeps the tab in the hash (keys 1 to 8) and lays the views out.
 import { useEffect, useState } from "react";
-import {
-  Activity,
-  Heart,
-  Apple,
-  FlaskConical,
-  Pill as PillIcon,
-  Stethoscope,
-  ClipboardList,
-  FileText,
-  Lock,
-  type LucideIcon,
-} from "lucide-react";
+import { Activity, Brain, FileText, FlaskConical, Footprints, HeartPulse, LayoutGrid, Moon, Pill as PillIcon } from "lucide-react";
 import { FreshnessIndicator, type FreshnessData } from "@/components/FreshnessIndicator";
-import EmptyStateGuide from "@/components/EmptyStateGuide";
-import { PageShell, PageHeader, Panel, PanelHeader, StatTile, Pill } from "@/components/ui/chrome";
-
-interface HealthFile {
-  name: string;
-  sections: string[];
-}
+import { ApiError, useApi } from "@/lib/api";
+import { own, sampleOf } from "@/lib/samples";
+import SampleMark from "@/components/SampleMark";
+import type { LabsData } from "@/lib/labs";
+import { PageShell, PageHeader, TabBar, type TabSpec } from "@/components/ui/chrome";
+import TrendBoard from "./TrendBoard";
+import { HealthSampleContext } from "./healthSample";
+import { HealthRollup, LabsView } from "./HealthTabs";
+import {
+  ACCENT,
+  BloodworkRegion,
+  HealthEmpty,
+  HealthFailed,
+  HealthHeaderStats,
+  LastNight,
+  RecordsRegion,
+  Region,
+  SourcesRegion,
+  SupplementsView,
+  TodayRegion,
+  type HealthFile,
+  type HealthLive,
+  type Section,
+} from "./HealthViews";
 
 interface HealthData {
   files?: HealthFile[];
+  supplements?: Section[];
+  metrics?: Section[];
+  live?: HealthLive;
+  labs?: LabsData;
   freshness?: FreshnessData;
 }
 
-interface FileMeta {
-  icon: LucideIcon;
-  label: string;
-  priority: number;
-}
+type TabKey = "overview" | "sleep" | "recovery" | "activity" | "mind" | "labs" | "supplements" | "records";
+const TABS: TabSpec<TabKey>[] = [
+  { id: "overview", label: "Overview", icon: LayoutGrid, hint: "1" },
+  { id: "sleep", label: "Sleep", icon: Moon, hint: "2" },
+  { id: "recovery", label: "Recovery", icon: HeartPulse, hint: "3" },
+  { id: "activity", label: "Activity", icon: Footprints, hint: "4" },
+  { id: "mind", label: "Mind", icon: Brain, hint: "5" },
+  { id: "labs", label: "Labs", icon: FlaskConical, hint: "6" },
+  { id: "supplements", label: "Supplements", icon: PillIcon, hint: "7" },
+  { id: "records", label: "Records", icon: FileText, hint: "8" },
+];
+const isTab = (s: string): s is TabKey => TABS.some((t) => t.id === s);
 
-const FILE_META: Record<string, FileMeta> = {
-  METRICS: { icon: Activity, label: "Metrics", priority: 1 },
-  FITNESS: { icon: Heart, label: "Fitness", priority: 2 },
-  NUTRITION: { icon: Apple, label: "Nutrition", priority: 3 },
-  CONDITIONS: { icon: ClipboardList, label: "Conditions", priority: 4 },
-  MEDICATIONS: { icon: PillIcon, label: "Medications", priority: 5 },
-  PROVIDERS: { icon: Stethoscope, label: "Providers", priority: 6 },
-  HISTORY: { icon: FileText, label: "History", priority: 7 },
-};
+/** A record's place on the page: labs first, then the core records in their usual order. */
+const PRIORITY: Record<string, number> = { METRICS: 1, FITNESS: 2, NUTRITION: 3, CONDITIONS: 4, MEDICATIONS: 5, SUPPLEMENTS: 5, PROVIDERS: 6, HISTORY: 7 };
+const priority = (name: string) => (name.startsWith("lab_results") ? 0 : PRIORITY[name.toUpperCase()] ?? 99);
 
-function fileMeta(name: string): FileMeta {
-  if (name.startsWith("lab_results")) {
-    return {
-      icon: FlaskConical,
-      label: name.replace(/^lab_results_/, "Labs — "),
-      priority: 0,
-    };
-  }
-  return FILE_META[name.toUpperCase()] || { icon: FileText, label: name, priority: 99 };
-}
-
-function FileCard({ file }: { file: HealthFile }) {
-  const meta = fileMeta(file.name);
-  const Icon = meta.icon;
+function NoLive({ what }: { what: string }) {
   return (
-    <Panel hover style={{ borderLeft: "3px solid var(--health)" }}>
-      <PanelHeader
-        title={meta.label}
-        icon={Icon}
-        actions={
-          <Pill dim="health" className="tabular-nums">
-            {file.sections.length} section{file.sections.length === 1 ? "" : "s"}
-          </Pill>
-        }
-      />
-      <div className="space-y-1.5" data-sensitive>
-        {file.sections.slice(0, 8).map((s, i) => (
-          <div key={i} className="flex items-start gap-2 text-xs text-ink-2">
-            <span
-              className="w-1 h-1 rounded-full mt-1.5 shrink-0"
-              style={{ backgroundColor: "var(--rhythms)", opacity: 0.6 }}
-            />
-            <span className="line-clamp-2">{s}</span>
-          </div>
-        ))}
-        {file.sections.length > 8 && (
-          <div className="text-[12px] italic pt-1 text-ink-3">
-            + {file.sections.length - 8} more
-          </div>
-        )}
-      </div>
-    </Panel>
+    <Region name="today" accent={ACCENT.today} title="Live" icon={HeartPulse}>
+      <HealthEmpty title={"No " + what + " readings yet"} body="These draw here once a wearable has synced a day." />
+    </Region>
   );
 }
 
 export default function HealthPage() {
-  const [data, setData] = useState<HealthData | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // The trend boards offer Year and Lifetime, so this page reads every stored day; /life reads the 180-day default.
+  const query = useApi<HealthData>("/api/life/health?days=all", { retry: false });
+  const { data = null, error: queryError } = query;
+  // Any failed read with no data to show is a failed feed, a non-2xx reply included, never a loader that does not end.
+  const error = !data && queryError ? (queryError instanceof ApiError ? `The health feed answered with status ${queryError.status}.` : String(queryError)) : null;
+  const [tab, setTab] = useState<TabKey>("overview");
+  // Health never connected: every tab draws the shipped sample under its mark, and the freshness pill, which would
+  // vouch for the data, reads only the reader's own (Pulse ISA F67, ISC-1325, ISC-1326).
+  const sample = sampleOf(data);
+
+  const changeTab = (k: TabKey) => {
+    setTab(k);
+    if (typeof window !== "undefined") window.location.hash = k;
+  };
+
+  // Hash-routed tab state (matches finances/agents pattern).
   useEffect(() => {
-    fetch("/api/life/health")
-      .then((r) => (r.ok ? r.json() : null))
-      .then(setData)
-      .catch((e) => setError(String(e)));
+    const apply = () => {
+      const h = window.location.hash.replace(/^#/, "");
+      if (isTab(h)) setTab(h);
+    };
+    apply();
+    window.addEventListener("hashchange", apply);
+    return () => window.removeEventListener("hashchange", apply);
   }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = TABS[parseInt(e.key, 10) - 1];
+      if (t) changeTab(t.id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const header = (
+    <PageHeader
+      title="Health"
+      icon={Activity}
+      subtitle="Sleep, recovery, activity, labs and supplements, fully private. Press 1 to 8 to switch tabs."
+      actions={
+        <>
+          {sample && <SampleMark sample={sample} />}
+          <HealthHeaderStats live={data?.live} metrics={data?.metrics} />
+          {/* A sample has no date of its own to vouch for: the pill draws only over the reader's own data. */}
+          {!sample && <FreshnessIndicator freshness={own(data)?.freshness} />}
+        </>
+      }
+    />
+  );
+
   if (error) {
     return (
       <PageShell>
-        <Panel style={{ borderLeft: "3px solid var(--err)" }}>
-          <h2 className="font-medium text-err">Failed to load health</h2>
-          <p className="text-sm text-ink-2">{error}</p>
-        </Panel>
+        {header}
+        <HealthFailed reason={error} checkedAt={query.errorUpdatedAt ? new Date(query.errorUpdatedAt).toISOString() : null} onRetry={() => void query.refetch()} />
       </PageShell>
     );
   }
-  if (!data) return <div className="p-8 text-sm text-ink-3">Loading Health...</div>;
+  if (!data) return <div className="p-8 text-[14px] font-medium text-pewter">Loading Health...</div>;
 
-  const files = (data.files || [])
-    .slice()
-    .sort((a, b) => fileMeta(a.name).priority - fileMeta(b.name).priority);
-  const labs = files.filter((f) => f.name.startsWith("lab_results"));
-  const nonLabs = files.filter((f) => !f.name.startsWith("lab_results"));
-  const isFreshInstall = files.length === 0;
+  const files = (data.files || []).slice().sort((a, b) => priority(a.name) - priority(b.name));
+  const live = data.live;
+  const hasLive = !!live && (live.current != null || live.daily.length > 0);
+  const hasDays = (live?.days?.length ?? 0) > 1;
+  const board = (groups: Parameters<typeof TrendBoard>[0]["groups"]) =>
+    hasDays ? <TrendBoard days={live?.days ?? []} journal={live?.journal ?? []} groups={groups} /> : null;
+  const sources = live?.current?.sources ?? {};
 
   return (
+    <HealthSampleContext.Provider value={sample}>
     <PageShell>
-      <PageHeader
-        title="Health"
-        icon={Activity}
-        subtitle="Lab results, fitness, nutrition, and trends over time — fully private. Observer mode blurs all data below."
-        actions={<FreshnessIndicator freshness={data.freshness} />}
-      />
-
-      {isFreshInstall && (
-        <EmptyStateGuide
-          section="Health Snapshots"
-          description="Lab results, fitness data, nutrition tracking, and trends over time."
-          userDir="HEALTH"
-          daPromptExample="help me set up where my health data lives"
-        />
+      {header}
+      <TabBar tabs={TABS} active={tab} onChange={changeTab} />
+      {tab === "overview" && <HealthRollup live={live} labs={data.labs} supplements={data.supplements || []} onOpen={changeTab} />}
+      {tab === "sleep" && (
+        <div className="flex flex-col gap-6">
+          {hasLive ? <LastNight live={live!} /> : <NoLive what="sleep" />}
+          {board(["sleep"])}
+        </div>
       )}
-
-      <div className="grid gap-3 grid-cols-2 sm:grid-cols-3">
-        <StatTile
-          label="Tracked Sources"
-          value={<span data-sensitive>{files.length}</span>}
-          dim="health"
-          icon={Activity}
-        />
-        <StatTile
-          label="Lab Panels"
-          value={<span data-sensitive>{labs.length}</span>}
-          dim="rhythms"
-          icon={FlaskConical}
-        />
-      </div>
-
-      <p className="text-sm flex items-center gap-2 text-ink-3">
-        <Lock className="w-3.5 h-3.5" /> Fully private. Observer mode blurs all data below.
-      </p>
-
-      {labs.length > 0 && (
-        <section>
-          <h2 className="text-[13px] font-medium uppercase tracking-widest text-ink-3 mb-4 flex items-center gap-2">
-            <FlaskConical className="w-4 h-4" /> Lab Panels
-          </h2>
-          <div className="prob-grid">
-            {labs.map((f) => (
-              <FileCard key={f.name} file={f} />
-            ))}
-          </div>
-        </section>
+      {tab === "recovery" && (
+        <div className="flex flex-col gap-6">
+          {hasLive ? <TodayRegion live={live!} /> : <NoLive what="recovery" />}
+          {board(["recovery"])}
+        </div>
       )}
-      {nonLabs.length > 0 && (
-        <section>
-          <h2 className="text-[13px] font-medium uppercase tracking-widest text-ink-3 mb-4">
-            Core Files
-          </h2>
-          <div className="prob-grid">
-            {nonLabs.map((f) => (
-              <FileCard key={f.name} file={f} />
-            ))}
-          </div>
-        </section>
+      {tab === "activity" && (
+        <div className="flex flex-col gap-6">
+          {!hasDays && <NoLive what="activity" />}
+          {board(["activity", "body"])}
+        </div>
+      )}
+      {tab === "mind" && (
+        <div className="flex flex-col gap-6">
+          {!hasDays && <NoLive what="mood or energy" />}
+          {board(["mind"])}
+        </div>
+      )}
+      {tab === "labs" && (
+        <LabsView labs={data.labs}>
+          <BloodworkRegion metrics={data.metrics ?? []} />
+        </LabsView>
+      )}
+      {tab === "supplements" && <SupplementsView sections={data.supplements || []} />}
+      {tab === "records" && (
+        <div className="flex flex-col gap-6">
+          <RecordsRegion files={files} />
+          {Object.keys(sources).length > 0 && <SourcesRegion sources={sources} />}
+        </div>
       )}
     </PageShell>
+    </HealthSampleContext.Provider>
   );
 }

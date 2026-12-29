@@ -28,7 +28,7 @@ const stats: HookStats = {
 
 let blockedSkills = ["keybindings-help"]
 const FAST_AGENT_TYPES = ["Explore"]
-const FAST_MODELS = ["haiku"]
+const FAST_MODELS = ["sonnet"]
 
 // ── Init ──
 
@@ -39,17 +39,6 @@ export function startHooks(config: HooksConfig): void {
 }
 
 // ── Route Handler ──
-
-export function handleHooksRequest(req: Request, pathname: string): Response | null {
-  if (req.method !== "POST") return null
-
-  try {
-    // Synchronous parsing isn't possible with Request — return a promise-wrapping response
-    return null // Handled by async version below
-  } catch {
-    return null
-  }
-}
 
 export async function handleHooksRequestAsync(req: Request, pathname: string): Promise<Response | null> {
   if (req.method !== "POST") return null
@@ -115,7 +104,9 @@ function handleAgentGuard(body: {
       hookSpecificOutput: {
         hookEventName: "PreToolUse",
         permissionDecision: "allow",
-        additionalContext: `WATCHDOG: Background agent "${name}" launching. If not already running, start an agent watchdog Monitor:\nMonitor({ description: "Agent watchdog", persistent: true, timeout_ms: 3600000, command: "bun $HOME/.claude/LIFEOS/TOOLS/AgentWatchdog.ts" })`,
+        additionalContext: `WATCHDOG: Background agent "${name}" launching. If not already running, start an agent watchdog Monitor:\nMonitor({ description: "Agent watchdog", timeout_ms: 1800000, command: "bun $HOME/.claude/LIFEOS/TOOLS/AgentWatchdog.ts" })\nMonitor watches end at 30 minutes; when the deadline notice arrives, re-arm the same call.`,
+        // Monitor watches end at their deadline, so the notice asks for a re-arm.
+        // public issue #2226, @cristbc
       },
     })
   }
@@ -139,5 +130,11 @@ function handleAgentGuard(body: {
 // ── Health ──
 
 export function hooksHealth(): { status: string; stats: HookStats } {
-  return { status: "ok", ...stats }
+  // Spreading `stats` at the top level put requests/skillGuard/agentGuard
+  // alongside `status` instead of under `stats`, so the returned object never
+  // matched the declared type and the health payload carried no `stats` key at
+  // all. The inner spread is deliberate: it hands back a snapshot rather than a
+  // live reference to the mutable counters.
+  // public issue #1765, @xmasyx
+  return { status: "ok", stats: { ...stats } }
 }

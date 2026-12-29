@@ -1,23 +1,19 @@
-# Update — idempotent re-overlay after a version bump
+# Update — signpost for installs that still read the old path
 
-Brings an existing install up to the current LifeOS version without touching the user's data. Safe to run repeatedly.
+This file exists for one reader: an install from before 2026-10-08 (7.x), whose Update step re-reads `Workflows/Update.md` after the release fetch. That path was renamed to `Intents/Update.md`. The real intent is there; this signpost only carries the agent over to it.
 
-## Voice notification (first action)
+## Ideal State
 
-```bash
-curl -s -X POST http://localhost:31337/notify -H "Content-Type: application/json" \
-  -d '{"message": "Running the Update workflow in the LifeOS skill to update your install"}' > /dev/null 2>&1 &
-```
+- An agent that arrives here from an older install's Update step ends on the current update sequence: the release fetch it just finished, then `bun Tools/InstallAll.ts --yes --json`, then Doctor.
+- The agent reads `Intents/Update.md` before it acts, and treats that file as the only source for what the update does.
+- This file holds no update logic of its own, so it cannot drift from `Intents/Update.md`.
 
-## Steps
+## Anti-criteria
 
-1. **DetectEnv** — `bun Tools/DetectEnv.ts`. If `isDevTree` → STOP (the source repo updates itself via git, not this workflow).
-2. **Version diff** — the skill carries no version field and there is no plugin manifest; versioning lives at the distribution layer (the GitHub release tag + `LIFEOS_RELEASES/<version>/` + the `install.sh` fetch's `LIFEOS_VERSION`). Compare the release version being updated to against the user's current install marker. If equal, report "already current" and exit.
-3. **Re-overlay system** — re-copy the system templates (CLAUDE, system prompt, `settings.system.json` minus hooks). These are system-owned and safe to overwrite.
-4. **Re-merge hooks** — `bun Tools/InstallHooks.ts` (idempotent): adds new hook entries, leaves existing ones, never duplicates (normalized-command dedup). Backs up `settings.json` first.
-5. **Scaffold new USER templates only** — `bun Tools/ScaffoldUser.ts` copyMissing: adds any NEW template files introduced by the version, never overwrites the user's existing files.
-6. **Re-activate imports** — `bun Tools/ActivateImports.ts` for any newly-shipped identity import lines.
-7. **Verify** — two evidence classes (hooks fire + imports resolve), same as Setup step 9.
+- Never follows any step an older copy of the Update intent listed after the fetch; those steps are replaced by the single `InstallAll.ts` command below.
+- Never restarts the release fetch. Reaching this file means the new skill is already in place.
 
-## Rule
-Update is **additive and non-destructive**. It never removes user customizations, never overwrites user data, never deletes hooks the user added. The only files it overwrites are system-owned templates.
+## Where to go
+
+1. Read `Intents/Update.md` in this skill directory.
+2. Continue from its step 3: from this skill directory run `bun Tools/InstallAll.ts --yes --json`, then `bun <configRoot>/LIFEOS/TOOLS/Doctor.ts`. Step 5 of that intent names the evidence the update report carries.
