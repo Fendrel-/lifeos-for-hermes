@@ -1,56 +1,38 @@
-# Phase 0 Setup Workflow
+# Phase 0 · LifeOS 10.0.311.1
 
-Use this workflow only when the principal asks to establish a new TELOS/context source or confirms that an existing configured source should be initialized. It is not an automatic installer phase.
+## First run
 
-## 1. Discover before asking
+The three numbered lines in `SKILL.md` are the complete first-run script. Start at the first unanswered line. The first message is the first question alone. One free-text prompt per turn. Never present full setup, a storage plan or a TELOS review during this sequence.
 
-Check for an already configured source and inspect any existing material. Search relevant prior sessions and durable memory for established identity, goals, projects, or terminology so the principal is not asked to repeat settled context.
+Use a supplied name exactly as given. If the user takes the default for their name, use the OS full name only if known and reliable. Accept keeping the shipped name for the assistant. Infer the timezone from the OS when available. No timezone question on first run. Never echo personal data as a proposed answer the user hasn't given.
 
-If multiple candidate sources exist, present them and ask which is authoritative. Do not merge them silently.
+Begin the third answer's work before offering more configuration. End with a brief line naming what's deferred and `/interview setup`. Voice, credentials, project, repository and the other systems remain untouched. If the user asked to work on TELOS, use the TELOS workflow for that request. Never launch it implicitly.
 
-## 2. Agree on topology
+## Deferral and resume
 
-Before creating files, agree on:
+The three answered prompts settle first run in this conversation. A previous unaccepted invitation to start does not. Keep the names and deferred status in session until saving is approved. When saving is requested, preview the exact change first. The equivalent of upstream's onboarding record is `lifeos/onboarding.json` under the active Hermes profile. Use `first_run_complete: true`, the UTC `deferred_at` timestamp and a `deferred` list of the remaining setup target IDs below. Preserve unrelated fields. Never put the first task, credentials or transcripts in this marker.
 
-- the configured `TELOS_DIR` or equivalent source location;
-- which sections/files are desired;
-- privacy and backup expectations;
-- whether the source is version-controlled;
-- whether any derived public profile is wanted;
-- whether Hindsight retention is separate, selective, or disabled for this material.
+Keep accepted names and timezone only in a user-approved identity destination. Do not use the source tree or TELOS as an identity store. If saving is declined, respect it and do not claim cross-session persistence. On a later invocation a completed marker, including an upstream deferral list, routes to the context check-in. Full setup revisits deferred targets on request. A skipped service stays off.
 
-No source path is bundled with HALOS.
+## Full setup
 
-## 3. Prepare a dry-run scaffold
+Only explicit `/interview setup` opens with the six setup targets, the optional system walk and the choice below. Briefly explain that the six take about five minutes and the rest is optional. Use this exact question from LifeOS.
 
-Draft the minimal structure in a temporary workspace. Prefer a small, comprehensible corpus over reproducing the historical LifeOS tree. A reasonable starting set is:
+> Want to start, or skip Phase 0 and pick up at TELOS?
 
-- mission or orientation;
-- goals;
-- current problems/challenges;
-- strategies;
-- beliefs/models;
-- wisdom/lessons;
-- active projects.
+If skipped, move directly to `Workflows/ContextCheckin.md`. Otherwise inspect what's already configured and apply the following steps in order, one question at a time. Skip settled fields. When the user wants to review an existing field, quote it and use "still right?" Never require a missing integration. Ask only the relevant prompts in `references/Questions.md` under each named setup target.
 
-Use neutral placeholders only where the principal has not supplied content. Do not invent identity claims.
+| Order | Registry target | Hermes handling |
+|---|---|---|
+| 0.1 | `DA_IDENTITY` | Use the chosen assistant name. Leave an existing persona intact. |
+| 0.2 | `PRINCIPAL_IDENTITY/setup` | Respect the user's name, pronunciation and timezone. |
+| 0.3 | `LIFEOS_CONFIG.toml/voice` | Offer the available voice option only when supported. |
+| 0.4 | `.env/credentials` | Use the current Hermes sign-in. Handle optional provider setup in Hermes settings. Never ask for or print a secret in chat. |
+| 0.5 | `PROJECTS/setup` | Use the approved project source and preserve existing aliases. |
+| 0.6 | `WORK/work_repo` | Only offer issue tracking if available. A repository name alone never authorizes connecting it or publishing anything. |
 
-## 4. Review and obtain approval
+Then walk the actual installed systems with a setup guide, one at a time. Offer each pending system once and respect skips. Never claim a service was activated without verifying it. When finished, use the LifeOS transition below. A break ends the conversation.
 
-Show the proposed files, headings, and destination. The principal may approve all, approve selected files, alter the topology, or defer. A generic request to continue does not authorize file creation when an option remains unanswered.
+> Moving to TELOS check-in, or break here?
 
-## 5. Write and verify
-
-After approval:
-
-1. create only approved files;
-2. preserve any pre-existing content;
-3. write the agreed initial statements with source attribution where applicable;
-4. read every created/updated file back;
-5. report exact paths and unresolved placeholders.
-
-Do not enable plugins, create cron jobs, inject a constitution, generate architecture summaries, call local HTTP reload routes, or retain the entire corpus as memory.
-
-## 6. Transition
-
-Once substantive context exists, continue with `ContextCheckin.md` only if the principal wants to. Otherwise stop with the verified scaffold and a concise list of deferred sections.
+Read back each approved change. Do not claim the original installer's rendering, background scanner, voice service, or generated summaries ran on Hermes.

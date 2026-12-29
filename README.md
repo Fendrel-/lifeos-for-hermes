@@ -24,6 +24,10 @@
 
 **LifeOS plugin 0.2.1** fixes overlapping saves from Hermes and Pulse. It also preserves explicit TELOS IDs when an interview adds notes or unnumbered entries. For goal completion, use a field such as `Progress: 40%`. Percentages in the goal title can describe targets. See [the Markdown example and update steps](pulse-desktop/README.md#interview-notes-and-goal-progress).
 
+## Starting the interview
+
+Run `/interview` in Hermes. An empty or heading-only TELOS folder starts the [three original LifeOS questions](upstream/LifeOS/install/skills/Interview/Intents/Phase0Setup.md), one at a time. The first is “What should I call you?” The third answer becomes the first task. Use `/interview setup` for the optional six setup targets or `/interview telos` for the [TELOS prompts](LifeOS/install/skills/Interview/references/Questions.md). Existing claims are reviewed against evidence. File edits still require approval.
+
 ## What this is
 
 Life OS for Hermes packages the public LifeOS operating doctrine as Hermes-compatible skills and an optional native plugin. Its central idea is straightforward: give an agent explicit methods for understanding a current state, defining an ideal state, and closing the gap with evidence rather than improvisation.

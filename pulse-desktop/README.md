@@ -25,7 +25,7 @@ The dashboard runs inside a restricted frame. All reads and writes go through a 
 
 ### Interview notes and goal progress
 
-In plugin 0.2.1, `/interview` can save structured Markdown to a configured TELOS directory. Once you approve the answers, reload Pulse. This example belongs in `GOALS.md`.
+The first `/interview` asks for names and a first task. Use `/interview telos` to work through the LifeOS questions for your configured directory. Names alone do not populate Pulse. Once you approve the answers, reload Pulse. This example belongs in `GOALS.md`.
 
 ```markdown
 # Goals
